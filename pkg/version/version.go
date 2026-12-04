@@ -18,7 +18,7 @@ package version
 
 var (
 	// Version current version number
-	Version = "v1.8.0-snapshot"
+	Version = "v1.8.0"
 	// ClientType client type
 	ClientType = "polaris-go"
 )
