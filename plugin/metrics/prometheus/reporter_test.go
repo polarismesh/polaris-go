@@ -185,7 +185,7 @@ func TestServiceCallMetricsSplitByCalleeTool(t *testing.T) {
 		{"mcp search", "search-mcp", string(model.InstanceTypeMCP), "search", 2, 2, 20, 30},
 		{"mcp lookup", "search-mcp", string(model.InstanceTypeMCP), "lookup", 1, 1, 50, 50},
 		{"other service same tool", "other-mcp", string(model.InstanceTypeMCP), "search", 1, 1, 70, 70},
-		{"a2a empty tool", "agent-svc", string(model.InstanceTypeA2A), "", 1, 1, 90, 90},
+		{"agent empty tool", "agent-svc", string(model.InstanceTypeAgent), "", 1, 1, 90, 90},
 		{"microservice empty tool", "order-svc", string(model.InstanceTypeMicroservice), "", 1, 1, 110, 110},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -221,7 +221,7 @@ func TestServiceCallGroupsIsolateInstanceTypes(t *testing.T) {
 		service      string
 	}{
 		{"mcp", model.InstanceTypeMCP, "search-mcp"},
-		{"a2a", model.InstanceTypeA2A, "agent-svc"},
+		{"agent", model.InstanceTypeAgent, "agent-svc"},
 		{"microservice", model.InstanceTypeMicroservice, "order-svc"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

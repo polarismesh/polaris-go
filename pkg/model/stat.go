@@ -28,17 +28,20 @@ const (
 	InstanceTypeMicroservice InstanceType = "microservice"
 	// InstanceTypeMCP 是 MCP Server 实例。
 	InstanceTypeMCP InstanceType = "mcp"
-	// InstanceTypeA2A 是 A2A Agent 实例。
-	InstanceTypeA2A InstanceType = "a2a"
+	// InstanceTypeAgent 是 A2A Agent 实例，指标维度取值为 agent。
+	InstanceTypeAgent InstanceType = "agent"
+	// InstanceTypeA2A 是 InstanceTypeAgent 的兼容别名，保留给已有调用方。
+	InstanceTypeA2A = InstanceTypeAgent
 )
 
 // NormalizeInstanceType 将任意输入收敛到有限指标维度，零值和未知值均视为 microservice。
+// a2a 与 agent 都归一化为 agent。
 func NormalizeInstanceType(value InstanceType) InstanceType {
 	switch InstanceType(strings.ToLower(strings.TrimSpace(string(value)))) {
 	case InstanceTypeMCP:
 		return InstanceTypeMCP
-	case InstanceTypeA2A:
-		return InstanceTypeA2A
+	case InstanceTypeAgent, "a2a":
+		return InstanceTypeAgent
 	default:
 		return InstanceTypeMicroservice
 	}

@@ -30,8 +30,11 @@ func TestNormalizeInstanceType(t *testing.T) {
 		{InstanceTypeMicroservice, InstanceTypeMicroservice},
 		{InstanceTypeMCP, InstanceTypeMCP},
 		{" MCP ", InstanceTypeMCP},
-		{InstanceTypeA2A, InstanceTypeA2A},
-		{" A2A ", InstanceTypeA2A},
+		{InstanceTypeAgent, InstanceTypeAgent},
+		{InstanceTypeA2A, InstanceTypeAgent},
+		{" A2A ", InstanceTypeAgent},
+		{"a2a", InstanceTypeAgent},
+		{" Agent ", InstanceTypeAgent},
 		{"unbounded-value", InstanceTypeMicroservice},
 	}
 	for _, test := range tests {

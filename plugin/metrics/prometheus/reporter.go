@@ -48,9 +48,6 @@ const (
 	_metricsPush        = "push"
 	_defaultJobName     = "polaris-client"
 	_defaultJobInstance = "instance"
-	// _agentInstanceTypeGrouping A2A 样本在推送 URL 分组标签 callee_instance_type 上的取值，
-	// 对应平台维度 agent；样本标签仍是 a2a。
-	_agentInstanceTypeGrouping = "agent"
 )
 
 var _ statreporter.StatReporter = (*PrometheusReporter)(nil)
@@ -601,7 +598,7 @@ func (pa *PushAction) buildPushers(address string) {
 	}{
 		{model.InstanceTypeMicroservice, _defaultJobInstance, sdkContextID},
 		{model.InstanceTypeMCP, statcommon.CalleeInstanceType, string(model.InstanceTypeMCP)},
-		{model.InstanceTypeA2A, statcommon.CalleeInstanceType, _agentInstanceTypeGrouping},
+		{model.InstanceTypeA2A, statcommon.CalleeInstanceType, string(model.InstanceTypeA2A)},
 	} {
 		group := pa.reporter.serviceCallGroupFor(spec.instanceType)
 		gatherer := prometheus.Gatherer(group.registry)
