@@ -47,6 +47,11 @@ type Config struct {
 	// 通过 Polaris 服务发现懒解析地址。
 	PushGatewayNamespace string `yaml:"pushGatewayNamespace"`
 	PushGatewayService   string `yaml:"pushGatewayService"`
+	// PushByInstanceType 开启后按被调实例类型拆分推送：MCP 样本推送到
+	// /metrics/job/polaris-client/callee_instance_type/mcp，A2A 样本推送到
+	// /metrics/job/polaris-client/callee_instance_type/agent，普通微服务、限流和熔断
+	// 指标仍推送到 /metrics/job/polaris-client/instance/<SDKContextID>。默认关闭。
+	PushByInstanceType bool `yaml:"pushByInstanceType"`
 }
 
 // Verify verify config

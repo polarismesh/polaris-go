@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/client_golang/prometheus/push"
+	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
 
 	"github.com/polarismesh/polaris-go/pkg/log"
@@ -47,6 +48,9 @@ const (
 	_metricsPush        = "push"
 	_defaultJobName     = "polaris-client"
 	_defaultJobInstance = "instance"
+	// _agentInstanceTypeGrouping A2A 样本在推送 URL 分组标签 callee_instance_type 上的取值，
+	// 对应平台维度 agent；样本标签仍是 a2a。
+	_agentInstanceTypeGrouping = "agent"
 )
 
 var _ statreporter.StatReporter = (*PrometheusReporter)(nil)
@@ -91,6 +95,9 @@ type PrometheusReporter struct {
 	insCollector            *statcommon.StatInfoRevisionCollector
 	rateLimitCollector      *statcommon.StatInfoRevisionCollector
 	circuitBreakerCollector *statcommon.StatInfoStatefulCollector
+	// serviceCallGroups 按被调实例类型拆分的服务调用分组。
+	// microservice 分组复用 registry、metricVecCaches 和 insCollector，并承载限流、熔断指标。
+	serviceCallGroups map[model.InstanceType]*serviceCallGroup
 
 	cancel context.CancelFunc
 	// 上下文日志
@@ -126,13 +133,15 @@ func (s *PrometheusReporter) Init(ctx *plugin.InitContext) error {
 	s.insCollector = statcommon.NewStatInfoRevisionCollector()
 	s.rateLimitCollector = statcommon.NewStatInfoRevisionCollector()
 	s.circuitBreakerCollector = statcommon.NewStatInfoStatefulCollector()
-	if err := s.initSampleMapping(statcommon.ServiceCallStrategy, statcommon.ServiceCallLabelOrder); err != nil {
+	if err := s.initServiceCallGroups(); err != nil {
 		return err
 	}
-	if err := s.initSampleMapping(statcommon.RateLimitStrategy, statcommon.RateLimitLabelOrder); err != nil {
+	if err := initSampleMapping(s.registry, s.metricVecCaches,
+		statcommon.RateLimitStrategy, statcommon.RateLimitLabelOrder); err != nil {
 		return err
 	}
-	if err := s.initSampleMapping(statcommon.CircuitBreakerStrategy, statcommon.CircuitBreakerLabelOrder); err != nil {
+	if err := initSampleMapping(s.registry, s.metricVecCaches,
+		statcommon.CircuitBreakerStrategy, statcommon.CircuitBreakerLabelOrder); err != nil {
 		return err
 	}
 	log.GetBaseLogger().Infof("[metrics]init action, cfg:%v", model.JSONString(s.cfg))
@@ -143,7 +152,7 @@ func (s *PrometheusReporter) Init(ctx *plugin.InitContext) error {
 		if s.cfg.port == adminPort {
 			log.GetBaseLogger().Infof("[metrics]init action, pull port is same as admin port, register metrics path")
 			mh := &metricsHttpHandler{
-				handler: promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}),
+				handler: promhttp.HandlerFor(s.gatherer(), promhttp.HandlerOpts{}),
 			}
 			s.initCtx.Config.GetGlobal().GetAdmin().RegisterPath(model.AdminHandler{
 				Path:        "/metrics",
@@ -161,13 +170,17 @@ func (s *PrometheusReporter) ReportStat(metricsType model.MetricType, metricsVal
 	case model.ServiceStat:
 		val, ok := metricsVal.(*model.ServiceCallResult)
 		if ok {
-			if s.insCollector == nil || val == nil {
+			if val == nil {
+				return nil
+			}
+			group := s.serviceCallGroupFor(val.GetInstanceType())
+			if group.insCollector == nil {
 				return nil
 			}
 			labels := statcommon.ConvertInsGaugeToLabels(val, s.clientIP)
 			s.logCtx.GetStatReportLogger().Debugf("[metrics][report] ServiceStat received: ns=%s svc=%s method=%s retCode=%v labels=%v",
 				val.GetNamespace(), val.GetService(), val.Method, val.GetRetCode(), labels)
-			s.insCollector.CollectStatInfo(val, labels, statcommon.ServiceCallStrategy,
+			group.insCollector.CollectStatInfo(val, labels, statcommon.ServiceCallStrategy,
 				statcommon.ServiceCallLabelOrder)
 		}
 	case model.RateLimitStat:
@@ -198,19 +211,108 @@ func (s *PrometheusReporter) ReportStat(metricsType model.MetricType, metricsVal
 	return nil
 }
 
-func (s *PrometheusReporter) initSampleMapping(strategies []statcommon.MetricValueAggregationStrategy, order []string) error {
+// initSampleMapping 按策略在指定 registry 上注册 GaugeVec。
+func initSampleMapping(registry *prometheus.Registry, caches map[string]*prometheus.GaugeVec,
+	strategies []statcommon.MetricValueAggregationStrategy, order []string) error {
 	for i := range strategies {
 		strategy := strategies[i]
 		guageVec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: strategy.GetStrategyName(),
 			Help: strategy.GetStrategyDescription(),
 		}, order)
-		s.metricVecCaches[strategy.GetStrategyName()] = guageVec
-		if err := s.registry.Register(guageVec); err != nil {
+		caches[strategy.GetStrategyName()] = guageVec
+		if err := registry.Register(guageVec); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// serviceCallGroup 一组按被调实例类型拆分的服务调用指标。
+// 每个分组有独立的 registry、GaugeVec 和 collector，revision 独立推进。
+type serviceCallGroup struct {
+	registry        *prometheus.Registry
+	metricVecCaches map[string]*prometheus.GaugeVec
+	insCollector    *statcommon.StatInfoRevisionCollector
+}
+
+// initServiceCallGroups 初始化三个实例类型的服务调用分组。
+// microservice 分组复用主 registry，主 registry 同时承载限流和熔断指标。
+func (s *PrometheusReporter) initServiceCallGroups() error {
+	microserviceGroup := &serviceCallGroup{
+		registry:        s.registry,
+		metricVecCaches: s.metricVecCaches,
+		insCollector:    s.insCollector,
+	}
+	if err := initSampleMapping(microserviceGroup.registry, microserviceGroup.metricVecCaches,
+		statcommon.ServiceCallStrategy, statcommon.ServiceCallLabelOrder); err != nil {
+		return err
+	}
+	s.serviceCallGroups = map[model.InstanceType]*serviceCallGroup{
+		model.InstanceTypeMicroservice: microserviceGroup,
+	}
+	for _, instanceType := range []model.InstanceType{model.InstanceTypeMCP, model.InstanceTypeA2A} {
+		group := &serviceCallGroup{
+			registry:        prometheus.NewRegistry(),
+			metricVecCaches: map[string]*prometheus.GaugeVec{},
+			insCollector:    statcommon.NewStatInfoRevisionCollector(),
+		}
+		if err := initSampleMapping(group.registry, group.metricVecCaches,
+			statcommon.ServiceCallStrategy, statcommon.ServiceCallLabelOrder); err != nil {
+			return err
+		}
+		s.serviceCallGroups[instanceType] = group
+	}
+	return nil
+}
+
+// serviceCallGroupFor 返回实例类型对应的分组；未初始化分组时回退到主 registry。
+func (s *PrometheusReporter) serviceCallGroupFor(instanceType model.InstanceType) *serviceCallGroup {
+	if group, ok := s.serviceCallGroups[model.NormalizeInstanceType(instanceType)]; ok {
+		return group
+	}
+	return &serviceCallGroup{
+		registry:        s.registry,
+		metricVecCaches: s.metricVecCaches,
+		insCollector:    s.insCollector,
+	}
+}
+
+// aggregateServiceCallGroups 把各分组当前 revision 的数据写入各自的 GaugeVec。
+func (s *PrometheusReporter) aggregateServiceCallGroups() {
+	if len(s.serviceCallGroups) == 0 {
+		statcommon.PutDataFromContainerInOrder(s.metricVecCaches, s.insCollector,
+			s.insCollector.GetCurrentRevision())
+		return
+	}
+	for _, group := range s.serviceCallGroups {
+		statcommon.PutDataFromContainerInOrder(group.metricVecCaches, group.insCollector,
+			group.insCollector.GetCurrentRevision())
+	}
+}
+
+// incServiceCallRevisions 推进各分组的 revision。
+func (s *PrometheusReporter) incServiceCallRevisions() {
+	if len(s.serviceCallGroups) == 0 {
+		s.insCollector.IncRevision()
+		return
+	}
+	for _, group := range s.serviceCallGroups {
+		group.insCollector.IncRevision()
+	}
+}
+
+// gatherer 合并各分组的 registry，Pull 和未拆分推送共用。
+// 各分组指标名、help 和类型一致，序列按 callee_instance_type 互不重叠。
+func (s *PrometheusReporter) gatherer() prometheus.Gatherer {
+	if len(s.serviceCallGroups) == 0 {
+		return s.registry
+	}
+	gatherers := make(prometheus.Gatherers, 0, len(s.serviceCallGroups))
+	for _, group := range s.serviceCallGroups {
+		gatherers = append(gatherers, group.registry)
+	}
+	return gatherers
 }
 
 func (s *PrometheusReporter) prepare() {
@@ -327,13 +429,13 @@ func (pa *PullAction) doAggregation(ctx context.Context) {
 		}()
 		pa.reporter.logCtx.GetStatReportLogger().Debugf("[metrics][pull] start aggregation stat metrics prometheus")
 
-		statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.insCollector,
-			pa.reporter.insCollector.GetCurrentRevision())
+		pa.reporter.aggregateServiceCallGroups()
 		statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.circuitBreakerCollector, 0)
 		statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.rateLimitCollector,
 			pa.reporter.rateLimitCollector.GetCurrentRevision())
 
-		insRevision := pa.reporter.insCollector.IncRevision()
+		pa.reporter.incServiceCallRevisions()
+		insRevision := pa.reporter.insCollector.GetCurrentRevision()
 		rateLimitRevision := pa.reporter.rateLimitCollector.IncRevision()
 
 		insCount := len(pa.reporter.insCollector.CollectValues())
@@ -394,7 +496,7 @@ func (pa *PullAction) Run(ctx context.Context) {
 		pa.ln = ln
 		pa.bindPort.Store(int32(ln.Addr().(*net.TCPAddr).Port))
 		handler := metricsHttpHandler{
-			handler: promhttp.HandlerFor(pa.reporter.registry, promhttp.HandlerOpts{}),
+			handler: promhttp.HandlerFor(pa.reporter.gatherer(), promhttp.HandlerOpts{}),
 		}
 
 		pa.reporter.logCtx.GetStatReportLogger().Infof("[metrics][pull] start metrics http-server address : %s", fmt.Sprintf("%s:%d", pa.bindIP, pa.bindPort.Load()))
@@ -424,12 +526,24 @@ type PushAction struct {
 	reporter *PrometheusReporter
 	cfg      *Config
 	pusher   *push.Pusher
+	// typePushers 按实例类型拆分推送时的 pusher 列表；未开启拆分时为空。
+	typePushers []*typePusher
 	// resolvedAddress 解析后的 pushgateway 地址：优先使用 cfg.Address，
 	// 为空时通过 Polaris 服务发现获取，避免 Init 时机过早导致的超时
 	resolvedAddress string
 	// push 失败日志收敛字段：首次 ERROR，后续同一错误每 30s 一次 WARN
 	lastPushErr    string
 	lastPushErrLog time.Time
+}
+
+// typePusher 按实例类型拆分推送的一个 pusher。
+type typePusher struct {
+	pusher *push.Pusher
+	group  *serviceCallGroup
+	// instanceType 是该 pusher 承载的实例类型。
+	instanceType model.InstanceType
+	// pending 为 true 表示当前 revision 的数据尚未成功推送。
+	pending bool
 }
 
 func (pa *PushAction) Init(initCtx *plugin.InitContext, reporter *PrometheusReporter) {
@@ -446,10 +560,7 @@ func (pa *PushAction) Init(initCtx *plugin.InitContext, reporter *PrometheusRepo
 		pa.resolvedAddress = pa.cfg.Address
 		reporter.logCtx.GetStatReportLogger().Infof(
 			"[metrics][push] pushgateway address from config: %s", pa.resolvedAddress)
-		pa.pusher = push.
-			New(pa.resolvedAddress, _defaultJobName).
-			Gatherer(reporter.registry).
-			Grouping(_defaultJobInstance, initCtx.SDKContextID)
+		pa.buildPushers(pa.resolvedAddress)
 	}
 }
 
@@ -457,6 +568,148 @@ func (pa *PushAction) Close() {
 	if pa.pusher != nil {
 		pa.pusher.Delete()
 	}
+	for _, tp := range pa.typePushers {
+		if tp.pusher != nil {
+			_ = tp.pusher.Delete()
+		}
+	}
+}
+
+// hasPushers 判断 pusher 是否已创建。
+func (pa *PushAction) hasPushers() bool {
+	return pa.pusher != nil || len(pa.typePushers) > 0
+}
+
+// buildPushers 按配置创建 pusher：未开启拆分时沿用单 pusher，开启后按实例类型拆分。
+func (pa *PushAction) buildPushers(address string) {
+	sdkContextID := ""
+	if pa.initCtx != nil {
+		sdkContextID = pa.initCtx.SDKContextID
+	}
+	if !pa.cfg.PushByInstanceType {
+		pa.pusher = push.
+			New(address, _defaultJobName).
+			Gatherer(pa.reporter.gatherer()).
+			Grouping(_defaultJobInstance, sdkContextID)
+		return
+	}
+	pa.typePushers = nil
+	for _, spec := range []struct {
+		instanceType  model.InstanceType
+		groupingName  string
+		groupingValue string
+	}{
+		{model.InstanceTypeMicroservice, _defaultJobInstance, sdkContextID},
+		{model.InstanceTypeMCP, statcommon.CalleeInstanceType, string(model.InstanceTypeMCP)},
+		{model.InstanceTypeA2A, statcommon.CalleeInstanceType, _agentInstanceTypeGrouping},
+	} {
+		group := pa.reporter.serviceCallGroupFor(spec.instanceType)
+		gatherer := prometheus.Gatherer(group.registry)
+		if spec.groupingName == statcommon.CalleeInstanceType {
+			gatherer = &instanceTypeGatherer{gatherer: group.registry, label: spec.groupingName}
+		}
+		pa.typePushers = append(pa.typePushers, &typePusher{
+			pusher: push.
+				New(address, _defaultJobName).
+				Gatherer(gatherer).
+				Grouping(spec.groupingName, spec.groupingValue),
+			group:        group,
+			instanceType: spec.instanceType,
+			pending:      true,
+		})
+	}
+}
+
+// aggregate 把各分组和限流、熔断的当前 revision 数据写入 GaugeVec。
+func (pa *PushAction) aggregate() {
+	pa.reporter.aggregateServiceCallGroups()
+	statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.circuitBreakerCollector, 0)
+	statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.rateLimitCollector,
+		pa.reporter.rateLimitCollector.GetCurrentRevision())
+}
+
+// push 推送当前 revision 的数据。拆分推送时各分组独立推进 revision，
+// 失败的分組保持 pending，下一周期只重推失败的分組。
+func (pa *PushAction) push() error {
+	if len(pa.typePushers) == 0 {
+		if err := pa.pusher.Push(); err != nil {
+			return err
+		}
+		pa.reporter.incServiceCallRevisions()
+		pa.reporter.rateLimitCollector.IncRevision()
+		return nil
+	}
+	var pushErr error
+	for _, tp := range pa.typePushers {
+		if !tp.pending {
+			continue
+		}
+		if pa.hasData(tp) {
+			if err := tp.pusher.Push(); err != nil {
+				if pushErr == nil {
+					pushErr = err
+				}
+				continue
+			}
+		}
+		// 没有样本时跳过空推送，同样推进 revision。
+		pa.markPushed(tp)
+	}
+	return pushErr
+}
+
+// markPushed 标记分组当前 revision 已推送并推进 revision。
+func (pa *PushAction) markPushed(tp *typePusher) {
+	tp.pending = false
+	tp.group.insCollector.IncRevision()
+	if tp.instanceType == model.InstanceTypeMicroservice {
+		pa.reporter.rateLimitCollector.IncRevision()
+	}
+}
+
+// hasData 判断分组当前 revision 是否有可推送的样本。
+func (pa *PushAction) hasData(tp *typePusher) bool {
+	if len(tp.group.insCollector.CollectValues()) > 0 {
+		return true
+	}
+	if tp.instanceType != model.InstanceTypeMicroservice {
+		return false
+	}
+	return len(pa.reporter.rateLimitCollector.CollectValues()) > 0 ||
+		len(pa.reporter.circuitBreakerCollector.CollectValues()) > 0
+}
+
+// instanceTypeGatherer 推送前剥离样本上的分组标签。
+// client_golang 的 Pusher 拒绝携带分组标签的样本，而网关只读 URL 分组标签，
+// 样本上的同名标签不影响 Barad 维度。
+type instanceTypeGatherer struct {
+	gatherer prometheus.Gatherer
+	label    string
+}
+
+// Gather 实现 prometheus.Gatherer。registry.Gather 每次返回新的 MetricFamily 和 Metric，
+// 但 Metric 的 Label 切片与 GaugeVec 内部共享，所以只替换切片，不原地裁剪。
+func (g *instanceTypeGatherer) Gather() ([]*dto.MetricFamily, error) {
+	families, err := g.gatherer.Gather()
+	if err != nil {
+		return nil, err
+	}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			labels := metric.GetLabel()
+			// GaugeVec 的 Write 会把内部 labelPairs 切片直接赋给导出的 Metric，
+			// 原地裁剪会污染 gauge 自身的标签，必须新建切片。
+			kept := make([]*dto.LabelPair, 0, len(labels))
+			for _, pair := range labels {
+				if pair.GetName() == g.label {
+					continue
+				}
+				kept = append(kept, pair)
+			}
+			metric.Label = kept
+		}
+	}
+	return families, nil
 }
 
 func (pa *PushAction) Run(ctx context.Context) {
@@ -471,10 +724,10 @@ func (pa *PushAction) Run(ctx context.Context) {
 				}
 			}()
 
-			// 首次 push 时若 pusher 为 nil（address 为空且 Init 时未创建），
+			// 首次 push 时若 pusher 尚未创建（address 为空且 Init 时未创建），
 			// 通过 Polaris 服务发现懒解析地址。此时 SDK 已运行一段时间，
 			// 服务发现连接已就绪，避免 Init 时机过早导致的超时。
-			if pa.pusher == nil {
+			if !pa.hasPushers() {
 				addr, err := resolvePushAddress(pa.initCtx, pa.cfg)
 				if err != nil {
 					pa.reporter.logCtx.GetStatReportLogger().Debugf(
@@ -485,19 +738,12 @@ func (pa *PushAction) Run(ctx context.Context) {
 				pa.reporter.logCtx.GetStatReportLogger().Infof(
 					"[metrics][push] pushgateway address resolved via service discovery (%s/%s): %s",
 					pa.cfg.PushGatewayNamespace, pa.cfg.PushGatewayService, pa.resolvedAddress)
-				pa.pusher = push.
-					New(pa.resolvedAddress, _defaultJobName).
-					Gatherer(pa.reporter.registry).
-					Grouping(_defaultJobInstance, pa.initCtx.SDKContextID)
+				pa.buildPushers(pa.resolvedAddress)
 			}
 
 			pa.reporter.logCtx.GetStatReportLogger().Debugf("[metrics][push] start push stat metrics to pushgateway")
 
-			statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.insCollector,
-				pa.reporter.insCollector.GetCurrentRevision())
-			statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.circuitBreakerCollector, 0)
-			statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.rateLimitCollector,
-				pa.reporter.rateLimitCollector.GetCurrentRevision())
+			pa.aggregate()
 
 			insCount := len(pa.reporter.insCollector.CollectValues())
 			rlCount := len(pa.reporter.rateLimitCollector.CollectValues())
@@ -510,8 +756,7 @@ func (pa *PushAction) Run(ctx context.Context) {
 				"[metrics][push] aggregation done: insMetrics=%d rateLimitMetrics=%d, pushing to %s",
 				insCount, rlCount, addr)
 
-			if err := pa.pusher.
-				Push(); err != nil {
+			if err := pa.push(); err != nil {
 				pa.logPushError(err)
 				return
 			}
@@ -523,11 +768,11 @@ func (pa *PushAction) Run(ctx context.Context) {
 				pa.lastPushErr = ""
 			}
 
-			insRevision := pa.reporter.insCollector.IncRevision()
-			rateLimitRevision := pa.reporter.rateLimitCollector.IncRevision()
 			if time.Since(lastRevisionLogTime) >= 30*time.Minute {
-				pa.reporter.logCtx.GetStatReportLogger().Infof("[metrics][push] revision collector inc current revision to %d", insRevision)
-				pa.reporter.logCtx.GetStatReportLogger().Infof("[metrics][push] collector inc current revision to %d", rateLimitRevision)
+				pa.reporter.logCtx.GetStatReportLogger().Infof("[metrics][push] revision collector inc current revision to %d",
+					pa.reporter.insCollector.GetCurrentRevision())
+				pa.reporter.logCtx.GetStatReportLogger().Infof("[metrics][push] collector inc current revision to %d",
+					pa.reporter.rateLimitCollector.GetCurrentRevision())
 				lastRevisionLogTime = time.Now()
 			}
 		}

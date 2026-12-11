@@ -16,6 +16,10 @@
 package prometheus
 
 import (
+	"bytes"
+	"io"
+	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,10 +28,19 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/polarismesh/polaris-go/pkg/model"
+	"github.com/polarismesh/polaris-go/pkg/plugin"
 	statcommon "github.com/polarismesh/polaris-go/plugin/metrics/common"
 )
 
 const testCalleeMethod = "tools/call"
+
+const (
+	testSDKContextID   = "sdk-1"
+	testPushGateway    = "http://pushgateway.test"
+	testLegacyPushPath = "/metrics/job/polaris-client/instance/" + testSDKContextID
+	testMCPPushPath    = "/metrics/job/polaris-client/callee_instance_type/mcp"
+	testAgentPushPath  = "/metrics/job/polaris-client/callee_instance_type/agent"
+)
 
 // testInstance 只实现服务调用标签需要的实例方法，其余方法由内嵌接口兜底。
 type testInstance struct {
@@ -45,12 +58,14 @@ func (i *testInstance) GetLogicSet() string  { return "" }
 func newServiceCallReporter(t *testing.T) *PrometheusReporter {
 	t.Helper()
 	reporter := &PrometheusReporter{
-		registry:        prometheus.NewRegistry(),
-		metricVecCaches: map[string]*prometheus.GaugeVec{},
-		insCollector:    statcommon.NewStatInfoRevisionCollector(),
-		clientIP:        "127.0.0.1",
+		registry:                prometheus.NewRegistry(),
+		metricVecCaches:         map[string]*prometheus.GaugeVec{},
+		insCollector:            statcommon.NewStatInfoRevisionCollector(),
+		rateLimitCollector:      statcommon.NewStatInfoRevisionCollector(),
+		circuitBreakerCollector: statcommon.NewStatInfoStatefulCollector(),
+		clientIP:                "127.0.0.1",
 	}
-	require.NoError(t, reporter.initSampleMapping(statcommon.ServiceCallStrategy, statcommon.ServiceCallLabelOrder))
+	require.NoError(t, reporter.initServiceCallGroups())
 	return reporter
 }
 
@@ -69,15 +84,14 @@ func newSuccessCall(service string, instanceType model.InstanceType, toolName st
 	}
 }
 
-// reportAndFlush 走与 ReportStat 相同的标签转换和聚合写入，再把当前窗口写入 GaugeVec。
-func reportAndFlush(reporter *PrometheusReporter, results ...*model.ServiceCallResult) {
+// report 走与 ReportStat 相同的标签转换，按实例类型写入对应分组的 collector。
+func report(reporter *PrometheusReporter, results ...*model.ServiceCallResult) {
 	for _, result := range results {
 		labels := statcommon.ConvertInsGaugeToLabels(result, reporter.clientIP)
-		reporter.insCollector.CollectStatInfo(result, labels, statcommon.ServiceCallStrategy,
+		group := reporter.serviceCallGroupFor(result.GetInstanceType())
+		group.insCollector.CollectStatInfo(result, labels, statcommon.ServiceCallStrategy,
 			statcommon.ServiceCallLabelOrder)
 	}
-	statcommon.PutDataFromContainerInOrder(reporter.metricVecCaches, reporter.insCollector,
-		reporter.insCollector.GetCurrentRevision())
 }
 
 type exportedSample struct {
@@ -85,9 +99,9 @@ type exportedSample struct {
 	value  float64
 }
 
-func gatherSamples(t *testing.T, reporter *PrometheusReporter) map[string][]exportedSample {
+func gatherSamples(t *testing.T, gatherer prometheus.Gatherer) map[string][]exportedSample {
 	t.Helper()
-	families, err := reporter.registry.Gather()
+	families, err := gatherer.Gather()
 	require.NoError(t, err)
 	samples := map[string][]exportedSample{}
 	for _, family := range families {
@@ -127,7 +141,7 @@ func findSample(t *testing.T, samples map[string][]exportedSample, metricName, s
 // 不同服务的同名 Tool 互不合并，A2A 与普通微服务样本携带空串 callee_tool 标签。
 func TestServiceCallMetricsSplitByCalleeTool(t *testing.T) {
 	reporter := newServiceCallReporter(t)
-	reportAndFlush(reporter,
+	report(reporter,
 		newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", 10*time.Millisecond),
 		newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", 30*time.Millisecond),
 		newSuccessCall("search-mcp", model.InstanceTypeMCP, "lookup", 50*time.Millisecond),
@@ -136,7 +150,8 @@ func TestServiceCallMetricsSplitByCalleeTool(t *testing.T) {
 		newSuccessCall("agent-svc", model.InstanceTypeA2A, "", 90*time.Millisecond),
 		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 110*time.Millisecond),
 	)
-	samples := gatherSamples(t, reporter)
+	reporter.aggregateServiceCallGroups()
+	samples := gatherSamples(t, reporter.gatherer())
 
 	metricNames := []string{
 		statcommon.MetricsNameUpstreamRequestTotal,
@@ -188,4 +203,227 @@ func TestServiceCallMetricsSplitByCalleeTool(t *testing.T) {
 			assert.Equal(t, test.maxDelay, maxDelay.value, "最大耗时")
 		})
 	}
+}
+
+// TestServiceCallGroupsIsolateInstanceTypes 验证各实例类型分组只包含本类型的序列，合并 gatherer 包含全部。
+func TestServiceCallGroupsIsolateInstanceTypes(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	report(reporter,
+		newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", 10*time.Millisecond),
+		newSuccessCall("agent-svc", model.InstanceTypeA2A, "", 20*time.Millisecond),
+		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 30*time.Millisecond),
+	)
+	reporter.aggregateServiceCallGroups()
+
+	for _, test := range []struct {
+		name         string
+		instanceType model.InstanceType
+		service      string
+	}{
+		{"mcp", model.InstanceTypeMCP, "search-mcp"},
+		{"a2a", model.InstanceTypeA2A, "agent-svc"},
+		{"microservice", model.InstanceTypeMicroservice, "order-svc"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			group := reporter.serviceCallGroupFor(test.instanceType)
+			samples := gatherSamples(t, group.registry)
+			require.Len(t, samples[statcommon.MetricsNameUpstreamRequestTotal], 1)
+			sample := samples[statcommon.MetricsNameUpstreamRequestTotal][0]
+			assert.Equal(t, test.service, sample.labels[statcommon.CalleeService])
+			assert.Equal(t, string(test.instanceType), sample.labels[statcommon.CalleeInstanceType])
+		})
+	}
+
+	merged := gatherSamples(t, reporter.gatherer())
+	assert.Len(t, merged[statcommon.MetricsNameUpstreamRequestTotal], 3)
+}
+
+type pushRequest struct {
+	method string
+	path   string
+	body   []byte
+}
+
+// fakePushClient 记录推送请求并按路径返回预设状态码，不依赖真实端口。
+type fakePushClient struct {
+	mu       sync.Mutex
+	requests []pushRequest
+	status   map[string]int
+}
+
+// Do 实现 push.HTTPDoer。
+func (c *fakePushClient) Do(req *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(req.Body)
+	c.mu.Lock()
+	c.requests = append(c.requests, pushRequest{method: req.Method, path: req.URL.Path, body: body})
+	c.mu.Unlock()
+	status := http.StatusAccepted
+	if code, ok := c.status[req.URL.Path]; ok {
+		status = code
+	}
+	return &http.Response{
+		StatusCode: status,
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+func (c *fakePushClient) snapshot() []pushRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]pushRequest(nil), c.requests...)
+}
+
+func (c *fakePushClient) countByPath(path string) int {
+	count := 0
+	for _, req := range c.snapshot() {
+		if req.path == path {
+			count++
+		}
+	}
+	return count
+}
+
+// newPushAction 构造 Push action 并把 pusher 的 HTTP 客户端换成假客户端。
+func newPushAction(t *testing.T, reporter *PrometheusReporter, client *fakePushClient,
+	byInstanceType bool) *PushAction {
+	t.Helper()
+	action := &PushAction{
+		initCtx:  &plugin.InitContext{SDKContextID: testSDKContextID},
+		reporter: reporter,
+		cfg:      &Config{Type: _metricsPush, Address: testPushGateway, PushByInstanceType: byInstanceType},
+	}
+	action.buildPushers(testPushGateway)
+	if action.pusher != nil {
+		action.pusher.Client(client)
+	}
+	for _, tp := range action.typePushers {
+		tp.pusher.Client(client)
+	}
+	return action
+}
+
+func findTypePusher(t *testing.T, action *PushAction, instanceType model.InstanceType) *typePusher {
+	t.Helper()
+	for _, tp := range action.typePushers {
+		if tp.instanceType == instanceType {
+			return tp
+		}
+	}
+	t.Fatalf("未找到 %s 的 typePusher", instanceType)
+	return nil
+}
+
+func reportAllTypes(reporter *PrometheusReporter) {
+	report(reporter,
+		newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", 10*time.Millisecond),
+		newSuccessCall("agent-svc", model.InstanceTypeA2A, "", 20*time.Millisecond),
+		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 30*time.Millisecond),
+	)
+}
+
+// TestPushByInstanceTypeGrouping 验证开启拆分后三条推送路径各自只带本类型样本，
+// 类型推送的样本上不再携带 callee_instance_type 分组标签。
+func TestPushByInstanceTypeGrouping(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	reportAllTypes(reporter)
+	client := &fakePushClient{}
+	action := newPushAction(t, reporter, client, true)
+	action.aggregate()
+	require.NoError(t, action.push())
+
+	requests := client.snapshot()
+	require.Len(t, requests, 3)
+	byPath := map[string]pushRequest{}
+	for _, req := range requests {
+		assert.Equal(t, http.MethodPut, req.method)
+		byPath[req.path] = req
+	}
+	require.Contains(t, byPath, testLegacyPushPath)
+	require.Contains(t, byPath, testMCPPushPath)
+	require.Contains(t, byPath, testAgentPushPath)
+
+	mcpBody := string(byPath[testMCPPushPath].body)
+	assert.Contains(t, mcpBody, "search-mcp")
+	assert.NotContains(t, mcpBody, "agent-svc")
+	assert.NotContains(t, mcpBody, "order-svc")
+	assert.NotContains(t, mcpBody, statcommon.CalleeInstanceType)
+
+	agentBody := string(byPath[testAgentPushPath].body)
+	assert.Contains(t, agentBody, "agent-svc")
+	assert.NotContains(t, agentBody, "search-mcp")
+	assert.NotContains(t, agentBody, "order-svc")
+	assert.NotContains(t, agentBody, statcommon.CalleeInstanceType)
+
+	legacyBody := string(byPath[testLegacyPushPath].body)
+	assert.Contains(t, legacyBody, "order-svc")
+	assert.NotContains(t, legacyBody, "search-mcp")
+	assert.NotContains(t, legacyBody, "agent-svc")
+	assert.Contains(t, legacyBody, statcommon.CalleeInstanceType)
+
+	for _, tp := range action.typePushers {
+		assert.False(t, tp.pending, "%s 分组应已推送", tp.instanceType)
+		assert.Equal(t, int64(1), tp.group.insCollector.GetCurrentRevision())
+	}
+}
+
+// TestPushWithoutInstanceTypeGrouping 验证未开启拆分时仍只有一次旧路径推送，包含三种类型。
+func TestPushWithoutInstanceTypeGrouping(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	reportAllTypes(reporter)
+	client := &fakePushClient{}
+	action := newPushAction(t, reporter, client, false)
+	action.aggregate()
+	require.NoError(t, action.push())
+
+	requests := client.snapshot()
+	require.Len(t, requests, 1)
+	assert.Equal(t, testLegacyPushPath, requests[0].path)
+	body := string(requests[0].body)
+	assert.Contains(t, body, "search-mcp")
+	assert.Contains(t, body, "agent-svc")
+	assert.Contains(t, body, "order-svc")
+	assert.Contains(t, body, statcommon.CalleeInstanceType)
+}
+
+// TestPushByInstanceTypePartialFailure 验证单个类型推送失败时只有它保持 pending，下一周期只重推它。
+func TestPushByInstanceTypePartialFailure(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	reportAllTypes(reporter)
+	client := &fakePushClient{status: map[string]int{testMCPPushPath: http.StatusInternalServerError}}
+	action := newPushAction(t, reporter, client, true)
+	action.aggregate()
+
+	require.Error(t, action.push())
+	assert.Equal(t, 1, client.countByPath(testLegacyPushPath))
+	assert.Equal(t, 1, client.countByPath(testAgentPushPath))
+	assert.Equal(t, 1, client.countByPath(testMCPPushPath))
+	assert.False(t, findTypePusher(t, action, model.InstanceTypeMicroservice).pending)
+	assert.False(t, findTypePusher(t, action, model.InstanceTypeA2A).pending)
+	assert.True(t, findTypePusher(t, action, model.InstanceTypeMCP).pending)
+	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeMicroservice).insCollector.GetCurrentRevision())
+	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeA2A).insCollector.GetCurrentRevision())
+	assert.Equal(t, int64(0), reporter.serviceCallGroupFor(model.InstanceTypeMCP).insCollector.GetCurrentRevision())
+
+	action.aggregate()
+	require.Error(t, action.push())
+	assert.Equal(t, 1, client.countByPath(testLegacyPushPath))
+	assert.Equal(t, 1, client.countByPath(testAgentPushPath))
+	assert.Equal(t, 2, client.countByPath(testMCPPushPath))
+}
+
+// TestPushSkipsEmptyGroups 验证没有样本的分组不产生空推送，revision 同样推进。
+func TestPushSkipsEmptyGroups(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	report(reporter, newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 30*time.Millisecond))
+	client := &fakePushClient{}
+	action := newPushAction(t, reporter, client, true)
+	action.aggregate()
+	require.NoError(t, action.push())
+
+	requests := client.snapshot()
+	require.Len(t, requests, 1)
+	assert.Equal(t, testLegacyPushPath, requests[0].path)
+	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeMCP).insCollector.GetCurrentRevision())
+	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeA2A).insCollector.GetCurrentRevision())
 }
