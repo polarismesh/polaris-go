@@ -17,6 +17,7 @@ package prometheus
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -80,6 +81,10 @@ type v2PushManager struct {
 
 	lastErr    string
 	lastErrLog time.Time
+
+	lastDropped    uint64
+	lastDroppedLog time.Time
+	droppedMutex   sync.Mutex
 }
 
 func newV2PushManager(reporter *PrometheusReporter, sdkContextID string) *v2PushManager {
@@ -110,7 +115,7 @@ func (m *v2PushManager) tick() {
 		return
 	}
 	m.seal()
-	m.sendDue(time.Now(), false)
+	m.sendDue(context.Background(), time.Now(), false)
 }
 
 // close 在限定时间内尝试发送全部已封存和待重试批次。
@@ -119,12 +124,13 @@ func (m *v2PushManager) close() {
 		return
 	}
 	m.seal()
-	deadline := time.Now().Add(v2PushCloseAttemptTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), v2PushCloseAttemptTimeout)
+	defer cancel()
 	for {
-		if m.sendDue(time.Now(), false) {
+		if m.sendDue(ctx, time.Now(), false) {
 			return
 		}
-		if !time.Now().Before(deadline) {
+		if ctx.Err() != nil {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -135,6 +141,16 @@ func (m *v2PushManager) seal() {
 	if m.reporter == nil || m.reporter.v2Collector == nil {
 		return
 	}
+	m.droppedMutex.Lock()
+	dropped := m.reporter.v2Collector.Dropped()
+	if dropped > m.lastDropped && time.Since(m.lastDroppedLog) >= v2PushErrorLogInterval &&
+		m.reporter.logCtx != nil {
+		m.reporter.logCtx.GetStatReportLogger().Errorf(
+			"[metrics][push][v2] active window capacity reached, dropped %d new label groups", dropped)
+		m.lastDropped = dropped
+		m.lastDroppedLog = time.Now()
+	}
+	m.droppedMutex.Unlock()
 	groups := m.reporter.v2Collector.Seal()
 	if len(groups) == 0 {
 		return
@@ -202,7 +218,7 @@ func (m *v2PushManager) enqueue(batch *v2PushBatch) {
 
 // sendDue 发送所有到期批次。force 为 true 时忽略退避时间。
 // 返回 true 表示当前没有待发送或待重试批次。
-func (m *v2PushManager) sendDue(now time.Time, force bool) bool {
+func (m *v2PushManager) sendDue(ctx context.Context, now time.Time, force bool) bool {
 	m.sendMutex.Lock()
 	defer m.sendMutex.Unlock()
 
@@ -220,11 +236,14 @@ func (m *v2PushManager) sendDue(now time.Time, force bool) bool {
 	allDone := true
 	for instanceType, queue := range queues {
 		for _, batch := range queue {
+			if ctx.Err() != nil {
+				return false
+			}
 			if !force && !batch.nextAttempt.IsZero() && now.Before(batch.nextAttempt) {
 				allDone = false
 				continue
 			}
-			status, err := m.sendBatch(address, batch)
+			status, err := m.sendBatch(ctx, address, batch)
 			switch {
 			case err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices:
 				m.removeBatch(instanceType, batch.id)
@@ -259,12 +278,12 @@ func (m *v2PushManager) removeBatch(instanceType model.InstanceType, batchID str
 	}
 }
 
-func (m *v2PushManager) sendBatch(address string, batch *v2PushBatch) (int, error) {
+func (m *v2PushManager) sendBatch(ctx context.Context, address string, batch *v2PushBatch) (int, error) {
 	target, err := v2PushURL(address, batch.instanceType)
 	if err != nil {
 		return 0, err
 	}
-	request, err := http.NewRequest(http.MethodPut, target, bytes.NewReader(batch.body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(batch.body))
 	if err != nil {
 		return 0, err
 	}

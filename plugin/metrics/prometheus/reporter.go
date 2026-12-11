@@ -103,6 +103,8 @@ type PrometheusReporter struct {
 	v2MetricVecs map[string]*prometheus.GaugeVec
 	// v2Exporter 负责 v2 Pull 的快照写入和缺失序列清理。
 	v2Exporter *v2PullExporter
+	// v2DroppedLogTime 控制活动窗口丢弃日志的输出频率。
+	v2DroppedLogTime time.Time
 
 	cancel context.CancelFunc
 	// 上下文日志
@@ -386,6 +388,12 @@ func (s *PrometheusReporter) v2Partition(val *model.ServiceCallResult) statcommo
 func (s *PrometheusReporter) applyV2Pull() {
 	if s.v2Exporter == nil || s.v2Collector == nil {
 		return
+	}
+	if dropped := s.v2Collector.Dropped(); dropped > 0 &&
+		time.Since(s.v2DroppedLogTime) >= pushErrLogInterval {
+		s.logCtx.GetStatReportLogger().Errorf(
+			"[metrics][pull][v2] active window capacity reached, dropped %d new label groups", dropped)
+		s.v2DroppedLogTime = time.Now()
 	}
 	s.v2Exporter.apply(s.v2Collector.Seal())
 }

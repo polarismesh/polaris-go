@@ -21,10 +21,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/polarismesh/polaris-go/pkg/model"
 )
+
+// DefaultV2WindowCapacity 限制单个 SDK Context 的活动窗口数，避免异常标签导致内存无界增长。
+const DefaultV2WindowCapacity = 1024
 
 // V2ServiceCallMetricNames v2 七项服务调用指标名，顺序固定。
 var V2ServiceCallMetricNames = []string{
@@ -84,13 +88,20 @@ func v2Millis(ns int64) float64 {
 // V2Collector 按窗口聚合 v2 七项服务调用指标。
 // 状态独立于 v1 的 revision collector：封存即取走并重置，不为空闲序列补 0。
 type V2Collector struct {
-	mutex   sync.Mutex
-	windows map[string]*V2Group
+	mutex    sync.Mutex
+	windows  map[string]*V2Group
+	capacity int
+	dropped  atomic.Uint64
 }
 
 // NewV2Collector 创建 v2 聚合器。
 func NewV2Collector() *V2Collector {
-	return &V2Collector{windows: map[string]*V2Group{}}
+	return &V2Collector{windows: map[string]*V2Group{}, capacity: DefaultV2WindowCapacity}
+}
+
+// Dropped 返回因活动窗口达到容量上限而丢弃的新标签组数量。
+func (c *V2Collector) Dropped() uint64 {
+	return c.dropped.Load()
 }
 
 // Observe 记录一次逻辑调用。labels 为 ConvertInsGaugeToLabels 的结果。
@@ -100,8 +111,9 @@ func (c *V2Collector) Observe(result *model.ServiceCallResult, labels map[string
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	group := c.windowLocked(partition, labels, 0)
+	group := c.windowLocked(partition, labels, c.capacity)
 	if group == nil {
+		c.dropped.Add(1)
 		return
 	}
 	group.Total++

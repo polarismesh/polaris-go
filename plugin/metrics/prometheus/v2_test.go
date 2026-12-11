@@ -17,6 +17,7 @@ package prometheus
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -255,17 +256,35 @@ func TestV2PushRetriesSameBatch(t *testing.T) {
 	manager := newV2PushManager(reporter, testSDKContextID)
 	manager.setAddress(server.URL)
 	manager.tick()
-	require.False(t, manager.sendDue(time.Now(), false), "退避期内不应立即重试")
+	require.False(t, manager.sendDue(context.Background(), time.Now(), false), "退避期内不应立即重试")
 
 	requests := receiver.snapshot()
 	require.Len(t, requests, 1)
-	require.True(t, manager.sendDue(time.Now().Add(2*time.Second), false))
+	require.True(t, manager.sendDue(context.Background(), time.Now().Add(2*time.Second), false))
 	requests = receiver.snapshot()
 	require.Len(t, requests, 2)
 	assert.Equal(t, requests[0].path, requests[1].path)
 	assert.Equal(t, requests[0].headers.Get(v2HeaderBatchID), requests[1].headers.Get(v2HeaderBatchID))
 	assert.Equal(t, requests[0].headers.Get(v2HeaderCompletedMinute), requests[1].headers.Get(v2HeaderCompletedMinute))
 	assert.Equal(t, requests[0].body, requests[1].body)
+}
+
+func TestV2PushHonorsCanceledContext(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	require.NoError(t, reporter.ReportStat(model.ServiceStat,
+		newV2Call("search-mcp", model.InstanceTypeMCP, "search", model.RetSuccess, 0, 200,
+			10*time.Millisecond, time.Now())))
+	receiver := &v2PushReceiver{}
+	server := httptest.NewServer(receiver)
+	t.Cleanup(server.Close)
+	manager := newV2PushManager(reporter, testSDKContextID)
+	manager.setAddress(server.URL)
+	manager.seal()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.False(t, manager.sendDue(ctx, time.Now(), false))
+	assert.Empty(t, receiver.snapshot(), "已取消的关闭流程不得再发请求")
 }
 
 func TestConfigVerifyReportVersion(t *testing.T) {

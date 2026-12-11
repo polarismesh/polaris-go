@@ -16,6 +16,7 @@
 package common
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -212,4 +213,16 @@ func TestV2CollectorPartitions(t *testing.T) {
 	require.Len(t, dropped, 1)
 	assert.Equal(t, mcpMinute200.Partition, dropped[0].Partition)
 	assert.Empty(t, capped.Merge([]V2Group{agentMinute100}, 1))
+}
+
+// TestV2CollectorObserveCapacity 验证活动窗口达到上限后不再为新标签组分配内存，并记录丢弃数。
+func TestV2CollectorObserveCapacity(t *testing.T) {
+	collector := NewV2Collector()
+	for i := 0; i < DefaultV2WindowCapacity+1; i++ {
+		labels := v2Labels("mcp-service", "tool-"+strconv.Itoa(i))
+		collector.Observe(v2Call(model.RetSuccess, 200, v2Delay(time.Millisecond), 0), labels,
+			V2Partition{InstanceType: string(model.InstanceTypeMCP)})
+	}
+	assert.Equal(t, uint64(1), collector.Dropped())
+	require.Len(t, collector.Seal(), DefaultV2WindowCapacity)
 }
