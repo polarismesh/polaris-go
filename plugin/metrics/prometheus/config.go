@@ -16,6 +16,7 @@
 package prometheus
 
 import (
+	"fmt"
 	"strconv"
 	"time"
 
@@ -52,10 +53,16 @@ type Config struct {
 	// /metrics/job/polaris-client/callee_instance_type/agent，普通微服务、限流和熔断
 	// 指标仍推送到 /metrics/job/polaris-client/instance/<SDKContextID>。默认关闭。
 	PushByInstanceType bool `yaml:"pushByInstanceType"`
+	// ReportVersion 指标口径版本，缺省 1。2 表示 v2 七项服务调用指标：
+	// 总耗时、4xx/5xx 和最小耗时，按窗口封存，不为空闲序列补 0。
+	ReportVersion int `yaml:"reportVersion"`
 }
 
 // Verify verify config
 func (c *Config) Verify() error {
+	if c.ReportVersion != 0 && c.ReportVersion != 1 && c.ReportVersion != 2 {
+		return fmt.Errorf("prometheus reportVersion must be 1 or 2, got %d", c.ReportVersion)
+	}
 	return nil
 }
 
@@ -78,5 +85,8 @@ func (c *Config) SetDefault() {
 	}
 	if c.PushGatewayService == "" {
 		c.PushGatewayService = defaultPushGatewayService
+	}
+	if c.ReportVersion == 0 {
+		c.ReportVersion = 1
 	}
 }

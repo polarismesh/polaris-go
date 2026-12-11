@@ -125,6 +125,16 @@ global:
         #如果设置为负数，则不会开启默认的http-server
         #如果设置为0，则随机选择一个可用端口进行启动 http-server
         metricPort: 28080
+        #描述: 服务调用指标口径版本
+        #类型:int
+        #默认值:1
+        #范围:1|2
+        #2 导出七项指标、v2 总耗时和按类型/完成分钟封存的 Push 批次
+        reportVersion: 1
+        #描述: v1 Push 是否按被调实例类型拆分路径
+        #类型:bool
+        #默认值:false
+        pushByInstanceType: false
         # #描述: 设置 pushgateway 的地址, 仅 type == push 时生效
         # #类型:string
         # #默认 ${global.serverConnector.addresses[0]}:9091

@@ -19,7 +19,12 @@
 - **MCP metadata**：新增无状态 MCP metadata helper，支持
   `mcp-streamable-http`、`mcp-sse` 和 `mcp-stdio` 校验。
 - **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`，Prometheus 和审计
-  指标增加 `callee_instance_type=microservice|mcp|a2a` 维度。
+  指标增加 `callee_instance_type=microservice|mcp|agent` 维度，兼容输入 `a2a`
+  统一归一为 `agent`。
+- **MCP / Agent v2 调用指标**：`ServiceCallResult` 新增可选 `ToolName`、
+  `HTTPStatus` 和 `CompletedAt`。Prometheus `reportVersion: 2` 导出七项调用指标，
+  其中 `upstream_rq_timeout` 为总耗时，耗时保留小数毫秒；Push 按实例类型和 UTC
+  完成分钟封存固定批次，携带版本、SDKContextID、批次号和完成分钟请求头并原批次重试。
 - **示例**：新增 AI Registry Agent、MCP 和 Skill 示例及真实服务端 E2E 脚本。
 
 ### 维护

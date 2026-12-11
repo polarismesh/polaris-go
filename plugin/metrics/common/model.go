@@ -69,6 +69,12 @@ const (
 	MetricsNameUpstreamRequestTimeout    = "upstream_rq_timeout"
 	MetricsNameUpstreamRequestMaxTimeout = "upstream_rq_max_timeout"
 	MetricsNameUpstreamRequestDelay      = "upstream_rq_delay"
+	// MetricsNameUpstreamRequest4xx 实际 HTTP 状态为 400 至 499 的调用数.
+	MetricsNameUpstreamRequest4xx = "upstream_rq_4xx"
+	// MetricsNameUpstreamRequest5xx 实际 HTTP 状态为 500 至 599 的调用数.
+	MetricsNameUpstreamRequest5xx = "upstream_rq_5xx"
+	// MetricsNameUpstreamRequestMinTimeout 同一组逻辑调用耗时的最小值.
+	MetricsNameUpstreamRequestMinTimeout = "upstream_rq_min_timeout"
 
 	// 限流相关指标信息.
 	MetricsNameRateLimitRequestTotal = "ratelimit_rq_total"

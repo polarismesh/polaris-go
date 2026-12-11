@@ -95,6 +95,14 @@ type PrometheusReporter struct {
 	// serviceCallGroups 按被调实例类型拆分的服务调用分组。
 	// microservice 分组复用 registry、metricVecCaches 和 insCollector，并承载限流、熔断指标。
 	serviceCallGroups map[model.InstanceType]*serviceCallGroup
+	// v2Collector 在 reportVersion 为 2 时启用，按窗口聚合 v2 七项指标。
+	v2Collector *statcommon.V2Collector
+	// v2Registry 承载 v2 Pull 的 GaugeVec。v2 与 v1 有同名指标，必须分开注册。
+	v2Registry *prometheus.Registry
+	// v2MetricVecs 是 v2 Pull 导出用的 GaugeVec，键为指标名。
+	v2MetricVecs map[string]*prometheus.GaugeVec
+	// v2Exporter 负责 v2 Pull 的快照写入和缺失序列清理。
+	v2Exporter *v2PullExporter
 
 	cancel context.CancelFunc
 	// 上下文日志
@@ -141,6 +149,9 @@ func (s *PrometheusReporter) Init(ctx *plugin.InitContext) error {
 		statcommon.CircuitBreakerStrategy, statcommon.CircuitBreakerLabelOrder); err != nil {
 		return err
 	}
+	if err := s.initV2(); err != nil {
+		return err
+	}
 	log.GetBaseLogger().Infof("[metrics]init action, cfg:%v", model.JSONString(s.cfg))
 	if s.cfg.Type == _metricsPull {
 		log.GetBaseLogger().Infof("[metrics]init: pull mode, metricHost=%s metricPort=%d", s.cfg.IP, s.cfg.port)
@@ -170,13 +181,17 @@ func (s *PrometheusReporter) ReportStat(metricsType model.MetricType, metricsVal
 			if val == nil {
 				return nil
 			}
+			labels := statcommon.ConvertInsGaugeToLabels(val, s.clientIP)
+			s.logCtx.GetStatReportLogger().Debugf("[metrics][report] ServiceStat received: ns=%s svc=%s method=%s retCode=%v labels=%v",
+				val.GetNamespace(), val.GetService(), val.Method, val.GetRetCode(), labels)
+			if s.useV2(val) {
+				s.v2Collector.Observe(val, labels, s.v2Partition(val))
+				return nil
+			}
 			group := s.serviceCallGroupFor(val.GetInstanceType())
 			if group.insCollector == nil {
 				return nil
 			}
-			labels := statcommon.ConvertInsGaugeToLabels(val, s.clientIP)
-			s.logCtx.GetStatReportLogger().Debugf("[metrics][report] ServiceStat received: ns=%s svc=%s method=%s retCode=%v labels=%v",
-				val.GetNamespace(), val.GetService(), val.Method, val.GetRetCode(), labels)
 			group.insCollector.CollectStatInfo(val, labels, statcommon.ServiceCallStrategy,
 				statcommon.ServiceCallLabelOrder)
 		}
@@ -303,13 +318,97 @@ func (s *PrometheusReporter) incServiceCallRevisions() {
 // 各分组指标名、help 和类型一致，序列按 callee_instance_type 互不重叠。
 func (s *PrometheusReporter) gatherer() prometheus.Gatherer {
 	if len(s.serviceCallGroups) == 0 {
-		return s.registry
+		if s.v2Registry == nil || s.cfg == nil || s.cfg.Type != _metricsPull {
+			return s.registry
+		}
+		return prometheus.Gatherers{s.registry, s.v2Registry}
 	}
 	gatherers := make(prometheus.Gatherers, 0, len(s.serviceCallGroups))
 	for _, group := range s.serviceCallGroups {
 		gatherers = append(gatherers, group.registry)
 	}
+	if s.v2Registry != nil && s.cfg != nil && s.cfg.Type == _metricsPull {
+		gatherers = append(gatherers, s.v2Registry)
+	}
 	return gatherers
+}
+
+// initV2 在 reportVersion 为 2 时初始化 v2 采集器和 Pull 导出用的 GaugeVec。
+func (s *PrometheusReporter) initV2() error {
+	if s.cfg == nil || s.cfg.ReportVersion != 2 {
+		return nil
+	}
+	s.v2Collector = statcommon.NewV2Collector()
+	s.v2MetricVecs = map[string]*prometheus.GaugeVec{}
+	s.v2Registry = prometheus.NewRegistry()
+	for _, name := range statcommon.V2ServiceCallMetricNames {
+		vec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: name,
+			Help: v2MetricHelp(name),
+		}, statcommon.ServiceCallLabelOrder)
+		s.v2MetricVecs[name] = vec
+		if err := s.v2Registry.Register(vec); err != nil {
+			return err
+		}
+	}
+	s.v2Exporter = newV2PullExporter(s.v2MetricVecs)
+	return nil
+}
+
+// useV2 判断本次调用是否进入 v2 采集。
+// Pull 模式全部服务调用走 v2；Push 模式只有 MCP 和 Agent 走 v2，普通微服务继续走 v1。
+func (s *PrometheusReporter) useV2(val *model.ServiceCallResult) bool {
+	if s.v2Collector == nil || s.cfg == nil {
+		return false
+	}
+	if s.cfg.Type != _metricsPush {
+		return true
+	}
+	return model.NormalizeInstanceType(val.GetInstanceType()) != model.InstanceTypeMicroservice
+}
+
+// v2Partition 返回 v2 窗口分区。Push 模式按 UTC 完成分钟划分，完成时间未填时用收到结果的时刻。
+func (s *PrometheusReporter) v2Partition(val *model.ServiceCallResult) statcommon.V2Partition {
+	partition := statcommon.V2Partition{
+		InstanceType: string(model.NormalizeInstanceType(val.GetInstanceType())),
+	}
+	if s.cfg != nil && s.cfg.Type == _metricsPush {
+		completedAt := val.GetCompletedAt()
+		if completedAt.IsZero() {
+			completedAt = time.Now()
+		}
+		partition.Minute = completedAt.UTC().Truncate(time.Minute).Unix()
+	}
+	return partition
+}
+
+// applyV2Pull 把本周期封存的 v2 快照写入 Gauge，并清理本周期缺失的序列。
+func (s *PrometheusReporter) applyV2Pull() {
+	if s.v2Exporter == nil || s.v2Collector == nil {
+		return
+	}
+	s.v2Exporter.apply(s.v2Collector.Seal())
+}
+
+func v2MetricHelp(name string) string {
+	switch name {
+	case statcommon.MetricsNameUpstreamRequestTotal:
+		return "total of request per window"
+	case statcommon.MetricsNameUpstreamRequestSuccess:
+		return "total of success request per window"
+	case statcommon.MetricsNameUpstreamRequest4xx:
+		return "total of request with HTTP status 400-499 per window"
+	case statcommon.MetricsNameUpstreamRequest5xx:
+		return "total of request with HTTP status 500-599 per window"
+	case statcommon.MetricsNameUpstreamRequestTimeout:
+		return "total of request delay per window"
+	case statcommon.MetricsNameUpstreamRequestMaxTimeout:
+		return "maximum request delay per window"
+	case statcommon.MetricsNameUpstreamRequestMinTimeout:
+		return "minimum request delay per window"
+	default:
+		return name
+	}
 }
 
 func (s *PrometheusReporter) prepare() {
@@ -430,6 +529,7 @@ func (pa *PullAction) doAggregation(ctx context.Context) {
 		statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.circuitBreakerCollector, 0)
 		statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.rateLimitCollector,
 			pa.reporter.rateLimitCollector.GetCurrentRevision())
+		pa.reporter.applyV2Pull()
 
 		pa.reporter.incServiceCallRevisions()
 		insRevision := pa.reporter.insCollector.GetCurrentRevision()
@@ -523,6 +623,8 @@ type PushAction struct {
 	reporter *PrometheusReporter
 	cfg      *Config
 	pusher   *push.Pusher
+	// v2 在 reportVersion 为 2 时负责 MCP 和 Agent 的封存、发送和重试。
+	v2 *v2PushManager
 	// typePushers 按实例类型拆分推送时的 pusher 列表；未开启拆分时为空。
 	typePushers []*typePusher
 	// resolvedAddress 解析后的 pushgateway 地址：优先使用 cfg.Address，
@@ -551,6 +653,9 @@ func (pa *PushAction) Init(initCtx *plugin.InitContext, reporter *PrometheusRepo
 		return
 	}
 	pa.cfg = cfgValue.(*Config)
+	if pa.cfg.ReportVersion == 2 {
+		pa.v2 = newV2PushManager(reporter, initCtx.SDKContextID)
+	}
 	// address 非空直接创建 pusher；为空则推迟到首轮 push 周期时通过服务发现解析地址，
 	// 避免 Init 时 SDK 尚未完全就绪导致 SyncGetOneInstance 超时。
 	if pa.cfg.Address != "" {
@@ -562,6 +667,9 @@ func (pa *PushAction) Init(initCtx *plugin.InitContext, reporter *PrometheusRepo
 }
 
 func (pa *PushAction) Close() {
+	if pa.v2 != nil {
+		pa.v2.close()
+	}
 	if pa.pusher != nil {
 		pa.pusher.Delete()
 	}
@@ -582,6 +690,9 @@ func (pa *PushAction) buildPushers(address string) {
 	sdkContextID := ""
 	if pa.initCtx != nil {
 		sdkContextID = pa.initCtx.SDKContextID
+	}
+	if pa.v2 != nil {
+		pa.v2.setAddress(address)
 	}
 	if !pa.cfg.PushByInstanceType {
 		pa.pusher = push.
@@ -740,6 +851,9 @@ func (pa *PushAction) Run(ctx context.Context) {
 
 			pa.reporter.logCtx.GetStatReportLogger().Debugf("[metrics][push] start push stat metrics to pushgateway")
 
+			if pa.v2 != nil {
+				pa.v2.tick()
+			}
 			pa.aggregate()
 
 			insCount := len(pa.reporter.insCollector.CollectValues())

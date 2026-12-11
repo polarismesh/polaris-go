@@ -87,3 +87,27 @@ func TestServiceCallResult_ToolName(t *testing.T) {
 	assert.Equal(t, "", nilResult.GetToolName())
 	assert.Nil(t, nilResult.SetToolName("search_doc"))
 }
+
+// TestServiceCallResult_HTTPStatusAndCompletedAt 测试场景：HTTPStatus 与 CompletedAt 的零值、读写和 nil 接收者。
+// 前置条件：构造空 ServiceCallResult 与 nil 接收者。
+// 预期结果：未设置时分别为 0 和零值时间；setter 返回自身指针并写入原值；nil 接收者不 panic。
+func TestServiceCallResult_HTTPStatusAndCompletedAt(t *testing.T) {
+	r := &ServiceCallResult{}
+	assert.Equal(t, 0, r.GetHTTPStatus())
+	assert.True(t, r.GetCompletedAt().IsZero())
+
+	completedAt := time.Date(2026, 12, 11, 9, 30, 0, 0, time.UTC)
+	assert.Same(t, r, r.SetHTTPStatus(503))
+	assert.Same(t, r, r.SetCompletedAt(completedAt))
+	assert.Equal(t, 503, r.GetHTTPStatus())
+	assert.Equal(t, completedAt, r.GetCompletedAt())
+
+	// 未知状态回到 0
+	assert.Equal(t, 0, r.SetHTTPStatus(0).GetHTTPStatus())
+
+	var nilResult *ServiceCallResult
+	assert.Equal(t, 0, nilResult.GetHTTPStatus())
+	assert.True(t, nilResult.GetCompletedAt().IsZero())
+	assert.Nil(t, nilResult.SetHTTPStatus(500))
+	assert.Nil(t, nilResult.SetCompletedAt(completedAt))
+}
