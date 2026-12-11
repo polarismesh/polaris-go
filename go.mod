@@ -3,7 +3,6 @@ module github.com/polarismesh/polaris-go
 go 1.19
 
 require (
-	github.com/agiledragon/gomonkey v2.0.2+incompatible
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/golang/protobuf v1.5.4
 	github.com/gonum/stat v0.0.0-20181125101827-41a0da705a5b
