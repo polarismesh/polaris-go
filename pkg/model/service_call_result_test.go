@@ -64,3 +64,26 @@ func TestServiceCallResult_SetCallerService(t *testing.T) {
 	assert.Equal(t, "", empty.GetCallerService())
 	assert.Equal(t, "", empty.GetCallerNamespace())
 }
+
+// TestServiceCallResult_ToolName 测试场景：ToolName 的初始值、读写、清空、链式返回和 nil 接收者。
+// 前置条件：构造空 ServiceCallResult，以及 nil 接收者。
+// 预期结果：未设置时返回空串；SetToolName 返回自身指针并按原值写入；清空后回到空串；
+// nil 接收者读取返回空串、写入返回 nil 且不 panic。
+func TestServiceCallResult_ToolName(t *testing.T) {
+	r := &ServiceCallResult{}
+	assert.Equal(t, "", r.GetToolName(), "未设置时应返回空串")
+
+	got := r.SetToolName("search_doc")
+	assert.Same(t, r, got, "SetToolName should return receiver for chaining")
+	assert.Equal(t, "search_doc", r.GetToolName())
+	assert.Equal(t, "search_doc", r.ToolName)
+
+	// 清空后回到零值
+	assert.Same(t, r, r.SetToolName(""))
+	assert.Equal(t, "", r.GetToolName())
+
+	// nil 接收者不 panic
+	var nilResult *ServiceCallResult
+	assert.Equal(t, "", nilResult.GetToolName())
+	assert.Nil(t, nilResult.SetToolName("search_doc"))
+}

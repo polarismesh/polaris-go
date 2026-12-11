@@ -793,6 +793,8 @@ type ServiceCallResult struct {
 	Timestamp time.Time
 	// InstanceType 是被调实例的受限类型维度；零值表示 microservice。
 	InstanceType InstanceType
+	// ToolName 是被调 MCP Tool 的名称，可选；非 MCP 调用使用零值。
+	ToolName string
 }
 
 // RateLimitGauge Rate Limit Gauge
@@ -1021,6 +1023,22 @@ func (s *ServiceCallResult) GetInstanceType() InstanceType {
 func (s *ServiceCallResult) SetInstanceType(instanceType InstanceType) *ServiceCallResult {
 	if s != nil {
 		s.InstanceType = NormalizeInstanceType(instanceType)
+	}
+	return s
+}
+
+// GetToolName 返回被调 MCP Tool 的名称；字段未设置或接收者为 nil 时返回空串。
+func (s *ServiceCallResult) GetToolName() string {
+	if s == nil {
+		return ""
+	}
+	return s.ToolName
+}
+
+// SetToolName 设置被调 MCP Tool 的名称，按原值保存；nil 接收者返回 nil。
+func (s *ServiceCallResult) SetToolName(toolName string) *ServiceCallResult {
+	if s != nil {
+		s.ToolName = toolName
 	}
 	return s
 }

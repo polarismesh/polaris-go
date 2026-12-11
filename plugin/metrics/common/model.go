@@ -54,6 +54,7 @@ const (
 	CalleeInstanceType = "callee_instance_type"
 	CalleeRetCode      = "callee_result_code"
 	CalleeMethod       = "callee_method"
+	CalleeTool         = "callee_tool"
 	CalleeResult       = "callee_result"
 	CallerNamespace    = "caller_namespace"
 	CallerService      = "caller_service"
@@ -121,6 +122,10 @@ var (
 		CalleeMethod: func(args interface{}) string {
 			val := args.(*model.ServiceCallResult)
 			return val.GetMethod()
+		},
+		CalleeTool: func(args interface{}) string {
+			val := args.(*model.ServiceCallResult)
+			return val.GetToolName()
 		},
 		CalleeResult: func(args interface{}) string {
 			val := args.(*model.ServiceCallResult)
