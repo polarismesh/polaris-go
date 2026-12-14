@@ -182,6 +182,7 @@ func (r *v2PushReceiver) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		r.status[request.URL.Path] = statuses[1:]
 	}
 	r.mutex.Unlock()
+	writer.Header().Set(v2HeaderAcceptedBatchID, request.Header.Get(v2HeaderBatchID))
 	writer.WriteHeader(status)
 }
 
@@ -369,7 +370,7 @@ func TestV2PushKeepsRateLimitAndCircuitBreakerInLegacyGroup(t *testing.T) {
 		body, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
 		requests = append(requests, pushRequest{method: req.Method, path: req.URL.Path, body: body})
-		return acceptedPushResponse(), nil
+		return acceptedPushResponse(req), nil
 	})
 	breaker := &model.CircuitBreakGauge{
 		CalleeService: &model.ServiceKey{Namespace: "Production", Service: "order-svc"},
@@ -434,8 +435,12 @@ func (f pushRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func acceptedPushResponse() *http.Response {
-	return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(nil))}
+func acceptedPushResponse(req *http.Request) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusAccepted,
+		Body:       http.NoBody,
+		Header:     http.Header{http.CanonicalHeaderKey(v2HeaderAcceptedBatchID): {req.Header.Get(v2HeaderBatchID)}},
+	}
 }
 
 func TestV2ResponseLossKeepsBatchAndNewCalls(t *testing.T) {
@@ -456,7 +461,7 @@ func TestV2ResponseLossKeepsBatchAndNewCalls(t *testing.T) {
 			failedAt = time.Now()
 			return nil, io.ErrUnexpectedEOF
 		}
-		return acceptedPushResponse(), nil
+		return acceptedPushResponse(req), nil
 	})
 	manager.seal()
 	retryAt := manager.sendDue(context.Background(), model.InstanceTypeMCP, now)
@@ -477,8 +482,8 @@ func TestV2PushRequiresAnAcceptanceStatus(t *testing.T) {
 				newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)))
 			manager := newV2PushManager(reporter, testSDKContextID)
 			manager.setAddress(testPushGateway)
-			manager.client.Transport = pushRoundTripper(func(*http.Request) (*http.Response, error) {
-				response := acceptedPushResponse()
+			manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
+				response := acceptedPushResponse(req)
 				response.StatusCode = status
 				return response, nil
 			})
@@ -502,7 +507,7 @@ func TestV2FlushSealsGroupsDeferredByFullQueue(t *testing.T) {
 	received := make(map[string]string)
 	manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
 		received[req.Header.Get(v2HeaderBatchID)] = req.Header.Get(v2HeaderCompletedMinute)
-		return acceptedPushResponse(), nil
+		return acceptedPushResponse(req), nil
 	})
 	start := time.Now().UTC().Truncate(time.Minute)
 	for i := 0; i <= v2PushQueueCapacity; i++ {
@@ -568,7 +573,7 @@ func TestSlowV2PushDoesNotBlockOtherTypesOrSealing(t *testing.T) {
 				legacySent <- struct{}{}
 			}
 		}
-		return acceptedPushResponse(), nil
+		return acceptedPushResponse(req), nil
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {
@@ -601,6 +606,8 @@ func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
 	action := newV2PushAction(t, reporter, func(req *http.Request) (*http.Response, error) {
 		if req.Method == http.MethodDelete {
 			deletes <- req.URL.Path
+		} else if req.URL.Path == testLegacyPushPath {
+			return acceptedPushResponse(req), nil
 		} else {
 			inFlight <- struct{}{}
 		}
@@ -614,6 +621,10 @@ func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
 		result := newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond).SetCompletedAt(minute)
 		require.NoError(t, reporter.ReportStat(model.ServiceStat, result))
 	}
+
+	require.NoError(t, reporter.ReportStat(model.ServiceStat,
+		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", time.Millisecond)))
+	require.NoError(t, action.push(context.Background()))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -648,5 +659,63 @@ func TestVerifyPushGatewayAddress(t *testing.T) {
 	}
 	for _, address := range []string{"http://", "ftp://host", "http://host?mode=v2", "http://host/#a", "http://host/?"} {
 		assert.Error(t, (&Config{Type: _metricsPush, Address: address}).Verify(), address)
+	}
+}
+
+func TestV2PullScrapeUsesOnePublishedWindow(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPull)
+	windows := [2][]statcommon.V2Group{}
+	for w := range windows {
+		for i := 0; i < 256; i++ {
+			result := newSuccessCall(fmt.Sprintf("service-%03d", i), model.InstanceTypeMCP, "lookup", time.Millisecond)
+			for j := 0; j <= w; j++ {
+				reporter.v2Collector.Observe(result, statcommon.ConvertInsGaugeToLabels(result, reporter.clientIP), reporter.v2Partition(result))
+			}
+		}
+		windows[w] = reporter.v2Collector.Seal()
+	}
+	reporter.v2Exporter.apply(windows[0])
+	gatherer := reporter.gatherer()
+	stop, done := make(chan struct{}), make(chan struct{})
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		for i := 1; ; i = 1 - i {
+			select {
+			case <-stop:
+				return
+			default:
+				reporter.v2Exporter.apply(windows[i])
+			}
+		}
+	}()
+	for i := 0; i < 20; i++ {
+		families, err := gatherer.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := make(map[string]float64, len(windows[0]))
+		for _, family := range families {
+			if family.GetName() != statcommon.MetricsNameUpstreamRequestTotal &&
+				family.GetName() != statcommon.MetricsNameUpstreamRequestSuccess &&
+				family.GetName() != statcommon.MetricsNameUpstreamRequestTimeout {
+				continue
+			}
+			for _, sample := range family.GetMetric() {
+				for _, label := range sample.GetLabel() {
+					if label.GetName() != statcommon.CalleeService {
+						continue
+					}
+					service, value := label.GetValue(), sample.GetGauge().GetValue()
+					if prev, ok := values[service]; ok && prev != value {
+						t.Fatalf("same scrape #%d %s has window counts/total ms %v and %v in %s", i, service, prev, value, family.GetName())
+					}
+					values[service] = value
+				}
+			}
+		}
 	}
 }

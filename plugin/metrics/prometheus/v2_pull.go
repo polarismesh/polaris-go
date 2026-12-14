@@ -17,24 +17,53 @@
 package prometheus
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	statcommon "github.com/polarismesh/polaris-go/plugin/metrics/common"
 )
 
 // v2PullExporter 把 v2 窗口快照写入 Gauge，并清理本周期缺失的序列。
 type v2PullExporter struct {
+	mu         sync.RWMutex
+	registry   *prometheus.Registry
 	metricVecs map[string]*prometheus.GaugeVec
 	// exported 记录上一周期导出的序列：指标名 -> 标签键 -> 标签。
 	exported map[string]map[string]map[string]string
 }
 
-func newV2PullExporter(metricVecs map[string]*prometheus.GaugeVec) *v2PullExporter {
-	return &v2PullExporter{metricVecs: metricVecs}
+func newV2PullExporter() (*v2PullExporter, error) {
+	e := &v2PullExporter{
+		registry:   prometheus.NewRegistry(),
+		metricVecs: make(map[string]*prometheus.GaugeVec, len(statcommon.V2ServiceCallMetricNames)),
+	}
+	for _, name := range statcommon.V2ServiceCallMetricNames {
+		vec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: name,
+			Help: v2MetricHelp(name),
+		}, statcommon.ServiceCallLabelOrder)
+		if err := e.registry.Register(vec); err != nil {
+			return nil, err
+		}
+		e.metricVecs[name] = vec
+	}
+	return e, nil
+}
+
+// Gather returns a single published window, including its set of label groups.
+func (e *v2PullExporter) Gather() ([]*dto.MetricFamily, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.registry.Gather()
 }
 
 // apply 写入本周期快照，删除上一周期有而本周期没有的序列。
 func (e *v2PullExporter) apply(groups []statcommon.V2Group) (skipped int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	current := make(map[string]map[string]map[string]string, len(e.metricVecs))
 	for _, group := range groups {
 		for name, value := range group.Values() {

@@ -50,13 +50,13 @@ type Config struct {
 	// 通过 Polaris 服务发现懒解析地址。
 	PushGatewayNamespace string `yaml:"pushGatewayNamespace"`
 	PushGatewayService   string `yaml:"pushGatewayService"`
-	// PushByInstanceType 开启后按被调实例类型拆分推送：MCP 样本推送到
-	// /metrics/job/polaris-client/callee_instance_type/mcp，A2A 样本推送到
-	// /metrics/job/polaris-client/callee_instance_type/agent，普通微服务、限流和熔断
-	// 指标仍推送到 /metrics/job/polaris-client/instance/<SDKContextID>。默认关闭。
+	// PushByInstanceType 在 v1 中为 MCP 和 Agent 同时使用 callee_instance_type
+	// 和 instance（SDKContextID）作为分组标签。普通微服务、限流和熔断只按
+	// instance 分组。默认关闭。
 	PushByInstanceType bool `yaml:"pushByInstanceType"`
 	// ReportVersion 指标口径版本，缺省 1。2 表示 v2 七项服务调用指标：
 	// 总耗时、4xx/5xx 和最小耗时，按窗口封存，不为空闲序列补 0。
+	// v2 Push 需要支持 /metrics/v2/job/ 路径和持久接收确认的网关。
 	ReportVersion int `yaml:"reportVersion"`
 }
 

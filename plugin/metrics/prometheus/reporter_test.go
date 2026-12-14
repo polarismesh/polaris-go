@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -39,11 +40,13 @@ import (
 const testCalleeMethod = "tools/call"
 
 const (
-	testSDKContextID   = "sdk-1"
-	testPushGateway    = "http://pushgateway.test"
-	testLegacyPushPath = "/metrics/job/polaris-client/instance/" + testSDKContextID
-	testMCPPushPath    = "/metrics/job/polaris-client/callee_instance_type/mcp"
-	testAgentPushPath  = "/metrics/job/polaris-client/callee_instance_type/agent"
+	testSDKContextID        = "sdk-1"
+	testPushGateway         = "http://pushgateway.test"
+	testLegacyPushPath      = "/metrics/job/polaris-client/instance/" + testSDKContextID
+	testMCPPushPath         = "/metrics/v2/job/polaris-client/callee_instance_type/mcp"
+	testLegacyMCPPushPath   = testLegacyPushPath + "/callee_instance_type/mcp"
+	testAgentPushPath       = "/metrics/v2/job/polaris-client/callee_instance_type/agent"
+	testLegacyAgentPushPath = testLegacyPushPath + "/callee_instance_type/agent"
 )
 
 // testInstance 只实现服务调用标签需要的实例方法，其余方法由内嵌接口兜底。
@@ -260,13 +263,13 @@ type fakePushClient struct {
 func (c *fakePushClient) Do(req *http.Request) (*http.Response, error) {
 	body, _ := io.ReadAll(req.Body)
 	c.mu.Lock()
-	c.requests = append(c.requests, pushRequest{method: req.Method, path: req.URL.Path, body: body})
+	c.requests = append(c.requests, pushRequest{method: req.Method, path: canonicalLegacyTestPath(req.URL.Path), body: body})
 	c.mu.Unlock()
 	if c.onPush != nil {
 		c.onPush()
 	}
 	status := http.StatusAccepted
-	if code, ok := c.status[req.URL.Path]; ok {
+	if code, ok := c.status[canonicalLegacyTestPath(req.URL.Path)]; ok {
 		status = code
 	}
 	return &http.Response{
@@ -274,6 +277,18 @@ func (c *fakePushClient) Do(req *http.Request) (*http.Response, error) {
 		Body:       io.NopCloser(bytes.NewReader(nil)),
 		Header:     make(http.Header),
 	}, nil
+}
+
+// Grouping labels may appear in either order in the Prometheus client URL.
+func canonicalLegacyTestPath(path string) string {
+	for _, typ := range []string{"mcp", "agent"} {
+		prefix := "/metrics/job/polaris-client/callee_instance_type/" + typ
+		prefix += "/instance/"
+		if strings.HasPrefix(path, prefix) {
+			return "/metrics/job/polaris-client/instance/" + strings.TrimPrefix(path, prefix) + "/callee_instance_type/" + typ
+		}
+	}
+	return path
 }
 
 func (c *fakePushClient) snapshot() []pushRequest {
@@ -351,16 +366,16 @@ func TestPushByInstanceTypeGrouping(t *testing.T) {
 		byPath[req.path] = req
 	}
 	require.Contains(t, byPath, testLegacyPushPath)
-	require.Contains(t, byPath, testMCPPushPath)
-	require.Contains(t, byPath, testAgentPushPath)
+	require.Contains(t, byPath, testLegacyMCPPushPath)
+	require.Contains(t, byPath, testLegacyAgentPushPath)
 
-	mcpBody := string(byPath[testMCPPushPath].body)
+	mcpBody := string(byPath[testLegacyMCPPushPath].body)
 	assert.Contains(t, mcpBody, "search-mcp")
 	assert.NotContains(t, mcpBody, "agent-svc")
 	assert.NotContains(t, mcpBody, "order-svc")
 	assert.NotContains(t, mcpBody, statcommon.CalleeInstanceType)
 
-	agentBody := string(byPath[testAgentPushPath].body)
+	agentBody := string(byPath[testLegacyAgentPushPath].body)
 	assert.Contains(t, agentBody, "agent-svc")
 	assert.NotContains(t, agentBody, "search-mcp")
 	assert.NotContains(t, agentBody, "order-svc")
@@ -400,12 +415,12 @@ func TestPushWithoutInstanceTypeGrouping(t *testing.T) {
 func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	reporter := newServiceCallReporter(t)
 	reportAllTypes(reporter)
-	client := &fakePushClient{status: map[string]int{testMCPPushPath: http.StatusInternalServerError}}
+	client := &fakePushClient{status: map[string]int{testLegacyMCPPushPath: http.StatusInternalServerError}}
 	action := newPushAction(t, reporter, client, true)
 	require.Error(t, action.push(context.Background()))
 	assert.Equal(t, 1, client.countByPath(testLegacyPushPath))
-	assert.Equal(t, 1, client.countByPath(testAgentPushPath))
-	assert.Equal(t, 1, client.countByPath(testMCPPushPath))
+	assert.Equal(t, 1, client.countByPath(testLegacyAgentPushPath))
+	assert.Equal(t, 1, client.countByPath(testLegacyMCPPushPath))
 	assert.False(t, findTypePusher(t, action, model.InstanceTypeMicroservice).pending)
 	assert.False(t, findTypePusher(t, action, model.InstanceTypeA2A).pending)
 	assert.True(t, findTypePusher(t, action, model.InstanceTypeMCP).pending)
@@ -416,12 +431,12 @@ func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	report(reporter, newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", time.Millisecond))
 	require.Error(t, action.push(context.Background()))
 	assert.Equal(t, 2, client.countByPath(testLegacyPushPath))
-	assert.Equal(t, 1, client.countByPath(testAgentPushPath))
-	assert.Equal(t, 2, client.countByPath(testMCPPushPath))
+	assert.Equal(t, 1, client.countByPath(testLegacyAgentPushPath))
+	assert.Equal(t, 2, client.countByPath(testLegacyMCPPushPath))
 
-	delete(client.status, testMCPPushPath)
+	delete(client.status, testLegacyMCPPushPath)
 	require.NoError(t, action.push(context.Background()))
-	assert.Equal(t, 3, client.countByPath(testMCPPushPath))
+	assert.Equal(t, 3, client.countByPath(testLegacyMCPPushPath))
 	assert.Equal(t, 2, client.countByPath(testLegacyPushPath))
 }
 
@@ -524,7 +539,7 @@ func TestLegacySplitPushSealsAllGroupsBeforeSending(t *testing.T) {
 	requests := client.snapshot()
 	require.Len(t, requests, 4)
 	for _, request := range []pushRequest{requests[1], requests[3]} {
-		assert.Equal(t, testMCPPushPath, request.path)
+		assert.Equal(t, testLegacyMCPPushPath, request.path)
 		assert.Equal(t, float64(1), legacyPushValues(t, request.body)[statcommon.MetricsNameUpstreamRequestTotal])
 	}
 }

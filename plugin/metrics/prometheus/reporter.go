@@ -17,7 +17,6 @@ package prometheus
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -101,10 +100,6 @@ type PrometheusReporter struct {
 	serviceCallGroups map[model.InstanceType]*serviceCallGroup
 	// v2Collector 在 reportVersion 为 2 时启用，按窗口聚合 v2 七项指标。
 	v2Collector *statcommon.V2Collector
-	// v2Registry 承载 v2 Pull 的 GaugeVec。v2 与 v1 有同名指标，必须分开注册。
-	v2Registry *prometheus.Registry
-	// v2MetricVecs 是 v2 Pull 导出用的 GaugeVec，键为指标名。
-	v2MetricVecs map[string]*prometheus.GaugeVec
 	// v2Exporter 负责 v2 Pull 的快照写入和缺失序列清理。
 	v2Exporter      *v2PullExporter
 	v2DroppedLog    windowDropLogger
@@ -331,17 +326,17 @@ func (s *PrometheusReporter) publishServiceCallGroups() {
 // 各分组指标名、help 和类型一致，序列按 callee_instance_type 互不重叠。
 func (s *PrometheusReporter) gatherer() prometheus.Gatherer {
 	if len(s.serviceCallGroups) == 0 {
-		if s.v2Registry == nil || s.cfg == nil || s.cfg.Type != _metricsPull {
+		if s.v2Exporter == nil {
 			return s.registry
 		}
-		return prometheus.Gatherers{s.registry, s.v2Registry}
+		return prometheus.Gatherers{s.registry, s.v2Exporter}
 	}
 	gatherers := make(prometheus.Gatherers, 0, len(s.serviceCallGroups))
 	for _, group := range s.serviceCallGroups {
 		gatherers = append(gatherers, group.registry)
 	}
-	if s.v2Registry != nil && s.cfg != nil && s.cfg.Type == _metricsPull {
-		gatherers = append(gatherers, s.v2Registry)
+	if s.v2Exporter != nil {
+		gatherers = append(gatherers, s.v2Exporter)
 	}
 	return gatherers
 }
@@ -352,19 +347,11 @@ func (s *PrometheusReporter) initV2() error {
 		return nil
 	}
 	s.v2Collector = statcommon.NewV2Collector()
-	s.v2MetricVecs = map[string]*prometheus.GaugeVec{}
-	s.v2Registry = prometheus.NewRegistry()
-	for _, name := range statcommon.V2ServiceCallMetricNames {
-		vec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: name,
-			Help: v2MetricHelp(name),
-		}, statcommon.ServiceCallLabelOrder)
-		s.v2MetricVecs[name] = vec
-		if err := s.v2Registry.Register(vec); err != nil {
-			return err
-		}
+	if s.cfg.Type == _metricsPull {
+		var err error
+		s.v2Exporter, err = newV2PullExporter()
+		return err
 	}
-	s.v2Exporter = newV2PullExporter(s.v2MetricVecs)
 	return nil
 }
 
@@ -665,13 +652,17 @@ func (pa *PullAction) Info() model.StatInfo {
 }
 
 type PushAction struct {
-	initCtx  *plugin.InitContext
-	reporter *PrometheusReporter
-	cfg      *Config
-	pusher   *push.Pusher
-	client   *http.Client
-	pending  bool
-	v2       *v2PushManager
+	initCtx       *plugin.InitContext
+	reporter      *PrometheusReporter
+	cfg           *Config
+	pusher        *push.Pusher
+	client        *http.Client
+	pending       bool
+	v2            *v2PushManager
+	discovery     *pushGatewayDiscovery
+	legacyGateway *discoveredPushGateway
+	legacyAddress string
+	legacyGroups  map[legacyPushGroup]*push.Pusher
 
 	typePushers      []*typePusher
 	cancel           context.CancelFunc
@@ -693,6 +684,11 @@ type typePusher struct {
 	pending bool
 }
 
+type legacyPushGroup struct {
+	address      string
+	instanceType model.InstanceType
+}
+
 func (pa *PushAction) Init(initCtx *plugin.InitContext, reporter *PrometheusReporter) {
 	pa.initCtx = initCtx
 	pa.reporter = reporter
@@ -709,6 +705,15 @@ func (pa *PushAction) Init(initCtx *plugin.InitContext, reporter *PrometheusRepo
 	if address := strings.TrimSpace(pa.cfg.Address); address != "" {
 		reporter.logCtx.GetStatReportLogger().Infof("[metrics][push] using configured pushgateway address")
 		pa.buildPushers(address)
+	} else {
+		pa.initDiscovery()
+	}
+}
+
+func (pa *PushAction) initDiscovery() {
+	pa.discovery = &pushGatewayDiscovery{initCtx: pa.initCtx, cfg: pa.cfg}
+	if pa.v2 != nil {
+		pa.v2.discovery = pa.discovery
 	}
 }
 
@@ -767,12 +772,17 @@ func (c legacyDeleteClient) Do(req *http.Request) (*http.Response, error) {
 }
 
 func (pa *PushAction) deleteLegacyGroups(ctx context.Context) {
-	client := legacyDeleteClient{ctx: ctx, client: pa.client}
-	if pa.pusher != nil {
-		pa.deleteLegacyGroup(pa.pusher, client)
+	if pa.initCtx == nil || pa.initCtx.SDKContextID == "" {
+		return
 	}
-	for _, tp := range pa.typePushers {
-		pa.deleteLegacyGroup(tp.pusher, client)
+	if len(pa.legacyGroups) == 0 {
+		return
+	}
+	httpClient := *pa.client
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := legacyDeleteClient{ctx: ctx, client: &httpClient}
+	for _, pusher := range pa.legacyGroups {
+		pa.deleteLegacyGroup(pusher, client)
 	}
 }
 
@@ -792,50 +802,75 @@ func (pa *PushAction) hasPushers() bool {
 
 // buildPushers 按配置创建 pusher：未开启拆分时沿用单 pusher，开启后按实例类型拆分。
 func (pa *PushAction) buildPushers(address string) {
+	pa.legacyAddress = address
+	pushURL := address
+	if target, err := parsePushGatewayAddress(address); err == nil {
+		pushURL = target.String()
+	}
 	sdkContextID := ""
 	if pa.initCtx != nil {
 		sdkContextID = pa.initCtx.SDKContextID
 	}
-	if pa.v2 != nil {
+	if pa.v2 != nil && pa.discovery == nil {
 		pa.v2.setAddress(address)
 	}
-	pa.client = &http.Client{Timeout: pushRequestTimeout}
+	if pa.client == nil {
+		pa.client = &http.Client{Timeout: pushRequestTimeout}
+	}
+	var client push.HTTPDoer = pa.client
+	if pa.discovery != nil {
+		client = legacyPushClient{client: pa.client, discovery: pa.discovery, target: pa.legacyGateway}
+	}
 	if !pa.cfg.PushByInstanceType {
 		pa.pusher = push.
-			New(address, _defaultJobName).
-			Client(pa.client).
+			New(pushURL, _defaultJobName).
+			Client(client).
 			Gatherer(pa.reporter.gatherer()).
 			Grouping(_defaultJobInstance, sdkContextID)
 		return
 	}
-	pa.typePushers = nil
-	for _, spec := range []struct {
-		instanceType  model.InstanceType
-		groupingName  string
-		groupingValue string
-	}{
-		{model.InstanceTypeMicroservice, _defaultJobInstance, sdkContextID},
-		{model.InstanceTypeMCP, statcommon.CalleeInstanceType, string(model.InstanceTypeMCP)},
-		{model.InstanceTypeA2A, statcommon.CalleeInstanceType, string(model.InstanceTypeA2A)},
-	} {
-		if pa.v2 != nil && spec.instanceType != model.InstanceTypeMicroservice {
-			continue
+	if len(pa.typePushers) == 0 {
+		for _, instanceType := range []model.InstanceType{model.InstanceTypeMicroservice, model.InstanceTypeMCP, model.InstanceTypeAgent} {
+			if pa.v2 != nil && instanceType != model.InstanceTypeMicroservice {
+				continue
+			}
+			pa.typePushers = append(pa.typePushers, &typePusher{
+				group: pa.reporter.serviceCallGroupFor(instanceType), instanceType: instanceType,
+			})
 		}
-		group := pa.reporter.serviceCallGroupFor(spec.instanceType)
-		gatherer := prometheus.Gatherer(group.registry)
-		if spec.groupingName == statcommon.CalleeInstanceType {
-			gatherer = &instanceTypeGatherer{gatherer: group.registry, label: spec.groupingName}
-		}
-		pa.typePushers = append(pa.typePushers, &typePusher{
-			pusher: push.
-				New(address, _defaultJobName).
-				Client(pa.client).
-				Gatherer(gatherer).
-				Grouping(spec.groupingName, spec.groupingValue),
-			group:        group,
-			instanceType: spec.instanceType,
-		})
 	}
+	for _, tp := range pa.typePushers {
+		gatherer := prometheus.Gatherer(tp.group.registry)
+		pusher := push.New(pushURL, _defaultJobName).Client(client).Grouping(_defaultJobInstance, sdkContextID)
+		if tp.instanceType != model.InstanceTypeMicroservice {
+			gatherer = &instanceTypeGatherer{gatherer: gatherer, label: statcommon.CalleeInstanceType}
+			pusher.Grouping(statcommon.CalleeInstanceType, string(tp.instanceType))
+		}
+		tp.pusher = pusher.Gatherer(gatherer)
+	}
+}
+
+type legacyPushClient struct {
+	client    *http.Client
+	discovery *pushGatewayDiscovery
+	target    *discoveredPushGateway
+}
+
+func (c legacyPushClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.client.Do(req)
+	if req.Context().Err() == nil && (err != nil || isRetryableV2Status(resp.StatusCode)) {
+		c.discovery.invalidate(c.target)
+	}
+	return resp, err
+}
+
+func (pa *PushAction) pushLegacyGroup(ctx context.Context, pusher *push.Pusher, instanceType model.InstanceType) error {
+	if pa.legacyGroups == nil {
+		pa.legacyGroups = make(map[legacyPushGroup]*push.Pusher)
+	}
+	// The gateway may have applied the write before a transport error occurs.
+	pa.legacyGroups[legacyPushGroup{address: pa.legacyAddress, instanceType: instanceType}] = pusher
+	return pusher.PushContext(ctx)
 }
 
 func (pa *PushAction) publishLegacyAuxiliaryMetrics() bool {
@@ -855,7 +890,7 @@ func (pa *PushAction) push(ctx context.Context) error {
 			pa.publishLegacyAuxiliaryMetrics()
 			pa.pending = true
 		}
-		if err := pa.pusher.PushContext(ctx); err != nil {
+		if err := pa.pushLegacyGroup(ctx, pa.pusher, ""); err != nil {
 			return err
 		}
 		pa.pending = false
@@ -878,7 +913,7 @@ func (pa *PushAction) push(ctx context.Context) error {
 		if !tp.pending {
 			continue
 		}
-		if err := tp.pusher.PushContext(ctx); err != nil {
+		if err := pa.pushLegacyGroup(ctx, tp.pusher, tp.instanceType); err != nil {
 			if pushErr == nil {
 				pushErr = err
 			}
@@ -924,6 +959,9 @@ func (g *instanceTypeGatherer) Gather() ([]*dto.MetricFamily, error) {
 
 func (pa *PushAction) Run(ctx context.Context) {
 	ctx, pa.cancel = context.WithCancel(ctx)
+	if pa.discovery == nil && !pa.hasPushers() {
+		pa.initDiscovery()
+	}
 	if pa.v2 != nil {
 		pa.v2Done = pa.v2.run(ctx, pa.cfg.Interval)
 	}
@@ -954,8 +992,8 @@ func (pa *PushAction) pushLegacyWindow(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if !pa.hasPushers() {
-		address, err := resolvePushAddress(pa.initCtx, pa.cfg)
+	if pa.discovery != nil {
+		target, err := pa.discovery.get(ctx)
 		if ctx.Err() != nil {
 			return
 		}
@@ -967,10 +1005,10 @@ func (pa *PushAction) pushLegacyWindow(ctx context.Context) {
 			}
 			return
 		}
-		pa.reporter.logCtx.GetStatReportLogger().Infof(
-			"[metrics][push] pushgateway address resolved via service discovery (%s/%s): %s",
-			pa.cfg.PushGatewayNamespace, pa.cfg.PushGatewayService, address)
-		pa.buildPushers(address)
+		if pa.legacyGateway != target {
+			pa.legacyGateway = target
+			pa.buildPushers(target.address)
+		}
 	}
 
 	if err := pa.push(ctx); err != nil {
@@ -1004,33 +1042,6 @@ func (pa *PushAction) logPushError(err error) {
 		pa.lastPushErrLog = now
 	}
 	pa.lastPushErr = errStr
-}
-
-// resolvePushAddress 解析 pushgateway 地址。
-// 优先使用 cfg.Address，为空时通过 Polaris 服务发现查 pushgateway 实例。
-// 设置 5s 超时 + 1 次重试，避免 cold start 时的默认 1s 超时过早失败。
-func resolvePushAddress(initCtx *plugin.InitContext, cfg *Config) (string, error) {
-	if initCtx == nil || initCtx.ValueCtx == nil || initCtx.ValueCtx.GetEngine() == nil {
-		return "", fmt.Errorf("pushgateway service discovery unavailable: engine not ready")
-	}
-	svc := cfg.PushGatewayService
-	ns := cfg.PushGatewayNamespace
-	req := &model.GetOneInstanceRequest{
-		FlowID:    uint64(time.Now().Unix()),
-		Service:   svc,
-		Namespace: ns,
-	}
-	req.SetTimeout(5 * time.Second)
-	req.SetRetryCount(1)
-	resp, err := initCtx.ValueCtx.GetEngine().SyncGetOneInstance(req)
-	if err != nil {
-		return "", fmt.Errorf("fail to get pushgateway instance from service %s/%s: %w", ns, svc, err)
-	}
-	instances := resp.GetInstances()
-	if len(instances) == 0 {
-		return "", fmt.Errorf("pushgateway service %s/%s has no instances", ns, svc)
-	}
-	return net.JoinHostPort(instances[0].GetHost(), strconv.FormatUint(uint64(instances[0].GetPort()), 10)), nil
 }
 
 // Info 插件信息.

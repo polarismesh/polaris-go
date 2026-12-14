@@ -39,12 +39,13 @@ const (
 	v2HeaderSDKContextID    = "X-Polaris-Metrics-SDK-Context-ID"
 	v2HeaderBatchID         = "X-Polaris-Metrics-Batch-ID"
 	v2HeaderCompletedMinute = "X-Polaris-Metrics-Completed-Minute"
+	v2HeaderAcceptedBatchID = "X-Polaris-Metrics-Accepted-Batch-ID"
 
 	v2PushQueueCapacity  = 64
 	v2PushInitialBackoff = time.Second
 	v2PushMaxBackoff     = 30 * time.Second
 	v2PushContentType    = "text/plain; version=0.0.4; charset=utf-8"
-	v2PushPathPrefix     = "/metrics/job/" + _defaultJobName + "/" + statcommon.CalleeInstanceType + "/"
+	v2PushPathPrefix     = "/metrics/v2/job/" + _defaultJobName + "/" + statcommon.CalleeInstanceType + "/"
 )
 
 var v2PushTypes = [...]model.InstanceType{model.InstanceTypeMCP, model.InstanceTypeAgent}
@@ -64,6 +65,7 @@ type v2PushManager struct {
 	reporter     *PrometheusReporter
 	sdkContextID string
 	client       *http.Client
+	discovery    *pushGatewayDiscovery
 	startedAt    int64
 	sequence     uint64 // owned by the sealer
 
@@ -109,12 +111,6 @@ func (m *v2PushManager) setAddress(address string) {
 	m.address = address
 }
 
-func (m *v2PushManager) hasAddress() bool {
-	m.mutex.Lock()
-	defer m.mutex.Unlock()
-	return m.address != ""
-}
-
 // run seals on the reporting interval independently of network I/O.
 func (m *v2PushManager) run(ctx context.Context, interval time.Duration) <-chan struct{} {
 	done := make(chan struct{})
@@ -132,11 +128,7 @@ func (m *v2PushManager) run(ctx context.Context, interval time.Duration) <-chan 
 				if ctx.Err() != nil {
 					return
 				}
-				if m.hasAddress() {
-					m.seal()
-				} else {
-					m.logWindowDrops()
-				}
+				m.seal()
 			}
 		}
 	}()
@@ -146,9 +138,6 @@ func (m *v2PushManager) run(ctx context.Context, interval time.Duration) <-chan 
 // flush runs after the normal senders have stopped. It also seals groups that
 // could not previously be queued because a type's queue was full.
 func (m *v2PushManager) flush(ctx context.Context) {
-	if !m.hasAddress() {
-		return
-	}
 	for ctx.Err() == nil {
 		m.seal()
 		wait := m.startSenders(ctx, true)
@@ -294,9 +283,6 @@ func (m *v2PushManager) sendDue(ctx context.Context, instanceType model.Instance
 	address := m.address
 	queue := append([]*v2PushBatch(nil), m.queues[instanceType]...)
 	m.mutex.Unlock()
-	if address == "" {
-		return time.Time{}
-	}
 
 	for _, batch := range queue {
 		if ctx.Err() != nil {
@@ -314,6 +300,26 @@ func (m *v2PushManager) sendDue(ctx context.Context, instanceType model.Instance
 }
 
 func (m *v2PushManager) attemptBatch(ctx context.Context, address string, batch *v2PushBatch) time.Time {
+	var target *discoveredPushGateway
+	var err error
+	if m.discovery != nil {
+		target, err = m.discovery.get(ctx)
+		if target != nil {
+			address = target.address
+		}
+	}
+	if err != nil || address == "" {
+		detail := "gateway address unavailable"
+		if err != nil {
+			detail = err.Error()
+		}
+		if ctx.Err() != nil {
+			return time.Time{}
+		}
+		m.logFailure(batch.instanceType, "discovery", detail)
+		batch.nextAttempt = time.Now().Add(v2PushInitialBackoff)
+		return batch.nextAttempt
+	}
 	status, err := m.sendBatch(ctx, address, batch)
 	instanceType := batch.instanceType
 	if err == nil && (status == http.StatusOK || status == http.StatusAccepted) {
@@ -322,6 +328,10 @@ func (m *v2PushManager) attemptBatch(ctx context.Context, address string, batch 
 	}
 	if ctx.Err() != nil {
 		return time.Time{}
+	}
+	if target != nil && (err != nil || status >= http.StatusInternalServerError ||
+		status == http.StatusNotFound || status == http.StatusMethodNotAllowed) {
+		m.discovery.invalidate(target)
 	}
 
 	var category, detail string
@@ -380,7 +390,11 @@ func (m *v2PushManager) sendBatch(ctx context.Context, address string, batch *v2
 		return 0, err
 	}
 	defer func() { _ = response.Body.Close() }()
-	_, _ = io.Copy(io.Discard, response.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+	if (response.StatusCode == http.StatusOK || response.StatusCode == http.StatusAccepted) &&
+		response.Header.Get(v2HeaderAcceptedBatchID) != batch.id {
+		return response.StatusCode, fmt.Errorf("pushgateway did not confirm durable acceptance")
+	}
 	return response.StatusCode, nil
 }
 
@@ -418,7 +432,8 @@ func parsePushGatewayAddress(address string) (*url.URL, error) {
 }
 
 func isRetryableV2Status(status int) bool {
-	return status == http.StatusRequestTimeout || status == http.StatusTooEarly ||
+	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed ||
+		status == http.StatusRequestTimeout || status == http.StatusTooEarly ||
 		status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
