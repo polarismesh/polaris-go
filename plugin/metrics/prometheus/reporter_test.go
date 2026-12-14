@@ -17,6 +17,8 @@ package prometheus
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -24,6 +26,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -150,7 +154,7 @@ func TestServiceCallMetricsSplitByCalleeTool(t *testing.T) {
 		newSuccessCall("agent-svc", model.InstanceTypeA2A, "", 90*time.Millisecond),
 		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 110*time.Millisecond),
 	)
-	reporter.aggregateServiceCallGroups()
+	reporter.publishServiceCallGroups()
 	samples := gatherSamples(t, reporter.gatherer())
 
 	metricNames := []string{
@@ -213,7 +217,7 @@ func TestServiceCallGroupsIsolateInstanceTypes(t *testing.T) {
 		newSuccessCall("agent-svc", model.InstanceTypeA2A, "", 20*time.Millisecond),
 		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 30*time.Millisecond),
 	)
-	reporter.aggregateServiceCallGroups()
+	reporter.publishServiceCallGroups()
 
 	for _, test := range []struct {
 		name         string
@@ -249,6 +253,7 @@ type fakePushClient struct {
 	mu       sync.Mutex
 	requests []pushRequest
 	status   map[string]int
+	onPush   func()
 }
 
 // Do 实现 push.HTTPDoer。
@@ -257,6 +262,9 @@ func (c *fakePushClient) Do(req *http.Request) (*http.Response, error) {
 	c.mu.Lock()
 	c.requests = append(c.requests, pushRequest{method: req.Method, path: req.URL.Path, body: body})
 	c.mu.Unlock()
+	if c.onPush != nil {
+		c.onPush()
+	}
 	status := http.StatusAccepted
 	if code, ok := c.status[req.URL.Path]; ok {
 		status = code
@@ -294,6 +302,10 @@ func newPushAction(t *testing.T, reporter *PrometheusReporter, client *fakePushC
 		cfg:      &Config{Type: _metricsPush, Address: testPushGateway, PushByInstanceType: byInstanceType},
 	}
 	action.buildPushers(testPushGateway)
+	return useFakePushClient(action, client)
+}
+
+func useFakePushClient(action *PushAction, client *fakePushClient) *PushAction {
 	if action.pusher != nil {
 		action.pusher.Client(client)
 	}
@@ -329,8 +341,7 @@ func TestPushByInstanceTypeGrouping(t *testing.T) {
 	reportAllTypes(reporter)
 	client := &fakePushClient{}
 	action := newPushAction(t, reporter, client, true)
-	action.aggregate()
-	require.NoError(t, action.push())
+	require.NoError(t, action.push(context.Background()))
 
 	requests := client.snapshot()
 	require.Len(t, requests, 3)
@@ -373,8 +384,7 @@ func TestPushWithoutInstanceTypeGrouping(t *testing.T) {
 	reportAllTypes(reporter)
 	client := &fakePushClient{}
 	action := newPushAction(t, reporter, client, false)
-	action.aggregate()
-	require.NoError(t, action.push())
+	require.NoError(t, action.push(context.Background()))
 
 	requests := client.snapshot()
 	require.Len(t, requests, 1)
@@ -392,9 +402,7 @@ func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	reportAllTypes(reporter)
 	client := &fakePushClient{status: map[string]int{testMCPPushPath: http.StatusInternalServerError}}
 	action := newPushAction(t, reporter, client, true)
-	action.aggregate()
-
-	require.Error(t, action.push())
+	require.Error(t, action.push(context.Background()))
 	assert.Equal(t, 1, client.countByPath(testLegacyPushPath))
 	assert.Equal(t, 1, client.countByPath(testAgentPushPath))
 	assert.Equal(t, 1, client.countByPath(testMCPPushPath))
@@ -403,13 +411,18 @@ func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	assert.True(t, findTypePusher(t, action, model.InstanceTypeMCP).pending)
 	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeMicroservice).insCollector.GetCurrentRevision())
 	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeA2A).insCollector.GetCurrentRevision())
-	assert.Equal(t, int64(0), reporter.serviceCallGroupFor(model.InstanceTypeMCP).insCollector.GetCurrentRevision())
+	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeMCP).insCollector.GetCurrentRevision())
 
-	action.aggregate()
-	require.Error(t, action.push())
-	assert.Equal(t, 1, client.countByPath(testLegacyPushPath))
+	report(reporter, newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", time.Millisecond))
+	require.Error(t, action.push(context.Background()))
+	assert.Equal(t, 2, client.countByPath(testLegacyPushPath))
 	assert.Equal(t, 1, client.countByPath(testAgentPushPath))
 	assert.Equal(t, 2, client.countByPath(testMCPPushPath))
+
+	delete(client.status, testMCPPushPath)
+	require.NoError(t, action.push(context.Background()))
+	assert.Equal(t, 3, client.countByPath(testMCPPushPath))
+	assert.Equal(t, 2, client.countByPath(testLegacyPushPath))
 }
 
 // TestPushSkipsEmptyGroups 验证没有样本的分组不产生空推送，revision 同样推进。
@@ -418,12 +431,116 @@ func TestPushSkipsEmptyGroups(t *testing.T) {
 	report(reporter, newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", 30*time.Millisecond))
 	client := &fakePushClient{}
 	action := newPushAction(t, reporter, client, true)
-	action.aggregate()
-	require.NoError(t, action.push())
+	require.NoError(t, action.push(context.Background()))
 
 	requests := client.snapshot()
 	require.Len(t, requests, 1)
 	assert.Equal(t, testLegacyPushPath, requests[0].path)
 	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeMCP).insCollector.GetCurrentRevision())
 	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeA2A).insCollector.GetCurrentRevision())
+}
+
+func TestPushByInstanceTypeReportsEachWindow(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			reporter := newV2Reporter(t, _metricsPush)
+			reporter.cfg.ReportVersion = version
+			if version == 1 {
+				reporter.v2Collector = nil
+			}
+			client := &fakePushClient{}
+			action := &PushAction{
+				initCtx:  &plugin.InitContext{SDKContextID: testSDKContextID},
+				reporter: reporter,
+				cfg:      reporter.cfg,
+			}
+			action.cfg.PushByInstanceType = true
+			if version == 2 {
+				action.v2 = newV2PushManager(reporter, testSDKContextID)
+			}
+			action.buildPushers(testPushGateway)
+			useFakePushClient(action, client)
+			for _, delays := range [][]time.Duration{nil, {10 * time.Millisecond, 30 * time.Millisecond}, {5 * time.Millisecond}} {
+				for _, delay := range delays {
+					require.NoError(t, reporter.ReportStat(model.ServiceStat,
+						newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", delay)))
+				}
+				require.NoError(t, action.push(context.Background()))
+			}
+
+			requests := client.snapshot()
+			require.Len(t, requests, 2)
+			for i, want := range []struct{ total, avg, max float64 }{{2, 20, 30}, {1, 5, 5}} {
+				assert.Equal(t, testLegacyPushPath, requests[i].path)
+				values := legacyPushValues(t, requests[i].body)
+				assert.Equal(t, want.total, values[statcommon.MetricsNameUpstreamRequestTotal])
+				assert.Equal(t, want.avg, values[statcommon.MetricsNameUpstreamRequestTimeout])
+				assert.Equal(t, want.max, values[statcommon.MetricsNameUpstreamRequestMaxTimeout])
+			}
+		})
+	}
+}
+
+func TestLegacyPushRetainsCallsArrivingInFlight(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			reporter := newServiceCallReporter(t)
+			call := newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", time.Millisecond)
+			report(reporter, call)
+			client := &fakePushClient{status: map[string]int{testLegacyPushPath: http.StatusServiceUnavailable}}
+			client.onPush = func() {
+				report(reporter, call, call)
+				client.onPush = nil
+			}
+			action := newPushAction(t, reporter, client, split)
+
+			require.Error(t, action.push(context.Background()))
+			delete(client.status, testLegacyPushPath)
+			require.NoError(t, action.push(context.Background()))
+			require.NoError(t, action.push(context.Background()))
+
+			requests := client.snapshot()
+			require.Len(t, requests, 3)
+			assert.Equal(t, requests[0].body, requests[1].body)
+			total := statcommon.MetricsNameUpstreamRequestTotal
+			assert.Equal(t, float64(1), legacyPushValues(t, requests[0].body)[total])
+			assert.Equal(t, float64(2), legacyPushValues(t, requests[2].body)[total])
+		})
+	}
+}
+
+func TestLegacySplitPushSealsAllGroupsBeforeSending(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	reportAllTypes(reporter)
+	client := &fakePushClient{}
+	client.onPush = func() {
+		report(reporter, newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond))
+		client.onPush = nil
+	}
+	action := newPushAction(t, reporter, client, true)
+	require.NoError(t, action.push(context.Background()))
+	require.NoError(t, action.push(context.Background()))
+
+	requests := client.snapshot()
+	require.Len(t, requests, 4)
+	for _, request := range []pushRequest{requests[1], requests[3]} {
+		assert.Equal(t, testMCPPushPath, request.path)
+		assert.Equal(t, float64(1), legacyPushValues(t, request.body)[statcommon.MetricsNameUpstreamRequestTotal])
+	}
+}
+
+func legacyPushValues(t *testing.T, body []byte) map[string]float64 {
+	t.Helper()
+	decoder := expfmt.NewDecoder(bytes.NewReader(body), expfmt.FmtProtoDelim)
+	values := map[string]float64{}
+	for {
+		var family dto.MetricFamily
+		if err := decoder.Decode(&family); err == io.EOF {
+			return values
+		} else {
+			require.NoError(t, err)
+		}
+		require.Len(t, family.GetMetric(), 1)
+		values[family.GetName()] = family.GetMetric()[0].GetGauge().GetValue()
+	}
 }

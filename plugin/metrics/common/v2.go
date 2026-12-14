@@ -27,7 +27,7 @@ import (
 	"github.com/polarismesh/polaris-go/pkg/model"
 )
 
-// DefaultV2WindowCapacity 限制单个 SDK Context 的活动窗口数，避免异常标签导致内存无界增长。
+// DefaultV2WindowCapacity limits active groups per instance type in one SDK context.
 const DefaultV2WindowCapacity = 1024
 
 // V2ServiceCallMetricNames v2 七项服务调用指标名，顺序固定。
@@ -88,15 +88,20 @@ func v2Millis(ns int64) float64 {
 // V2Collector 按窗口聚合 v2 七项服务调用指标。
 // 状态独立于 v1 的 revision collector：封存即取走并重置，不为空闲序列补 0。
 type V2Collector struct {
-	mutex    sync.Mutex
-	windows  map[string]*V2Group
-	capacity int
-	dropped  atomic.Uint64
+	mutex       sync.Mutex
+	windows     map[string]*V2Group
+	windowCount map[string]int
+	capacity    int
+	dropped     atomic.Uint64
 }
 
 // NewV2Collector 创建 v2 聚合器。
 func NewV2Collector() *V2Collector {
-	return &V2Collector{windows: map[string]*V2Group{}, capacity: DefaultV2WindowCapacity}
+	return &V2Collector{
+		windows:     map[string]*V2Group{},
+		windowCount: map[string]int{},
+		capacity:    DefaultV2WindowCapacity,
+	}
 }
 
 // Dropped 返回因活动窗口达到容量上限而丢弃的新标签组数量。
@@ -104,14 +109,22 @@ func (c *V2Collector) Dropped() uint64 {
 	return c.dropped.Load()
 }
 
+// Len returns the number of active groups.
+func (c *V2Collector) Len() int {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return len(c.windows)
+}
+
 // Observe 记录一次逻辑调用。labels 为 ConvertInsGaugeToLabels 的结果。
 func (c *V2Collector) Observe(result *model.ServiceCallResult, labels map[string]string, partition V2Partition) {
 	if result == nil {
 		return
 	}
+	key := v2WindowKey(partition, labels)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	group := c.windowLocked(partition, labels, c.capacity)
+	group := c.windowLocked(key, partition, labels, c.capacity)
 	if group == nil {
 		c.dropped.Add(1)
 		return
@@ -148,20 +161,24 @@ func (c *V2Collector) Observe(result *model.ServiceCallResult, labels map[string
 // Seal 取走当前所有窗口并重置，返回顺序稳定的结果。
 func (c *V2Collector) Seal() []V2Group {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	if len(c.windows) == 0 {
+	windows := c.windows
+	if len(windows) == 0 {
+		c.mutex.Unlock()
 		return nil
 	}
-	keys := make([]string, 0, len(c.windows))
-	for key := range c.windows {
+	c.windows = map[string]*V2Group{}
+	c.windowCount = map[string]int{}
+	c.mutex.Unlock()
+
+	keys := make([]string, 0, len(windows))
+	for key := range windows {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	groups := make([]V2Group, 0, len(keys))
 	for _, key := range keys {
-		groups = append(groups, *c.windows[key])
+		groups = append(groups, *windows[key])
 	}
-	c.windows = map[string]*V2Group{}
 	return groups
 }
 
@@ -171,7 +188,8 @@ func (c *V2Collector) Merge(groups []V2Group, capacityPerType int) (dropped []V2
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	for _, incoming := range groups {
-		group := c.windowLocked(incoming.Partition, incoming.Labels, capacityPerType)
+		key := v2WindowKey(incoming.Partition, incoming.Labels)
+		group := c.windowLocked(key, incoming.Partition, incoming.Labels, capacityPerType)
 		if group == nil {
 			dropped = append(dropped, incoming)
 			continue
@@ -193,30 +211,23 @@ func (c *V2Collector) Merge(groups []V2Group, capacityPerType int) (dropped []V2
 		group.DurationCount += incoming.DurationCount
 		group.SumNS += incoming.SumNS
 	}
+	c.dropped.Add(uint64(len(dropped)))
 	return dropped
 }
 
 // windowLocked 返回分区和标签对应的窗口，不存在时按该实例类型的容量上限创建。
-func (c *V2Collector) windowLocked(partition V2Partition, labels map[string]string,
+func (c *V2Collector) windowLocked(key string, partition V2Partition, labels map[string]string,
 	capacityPerType int) *V2Group {
-	key := v2WindowKey(partition, labels)
 	group := c.windows[key]
 	if group != nil {
 		return group
 	}
-	if capacityPerType > 0 {
-		count := 0
-		for _, existing := range c.windows {
-			if existing.Partition.InstanceType == partition.InstanceType {
-				count++
-			}
-		}
-		if count >= capacityPerType {
-			return nil
-		}
+	if capacityPerType > 0 && c.windowCount[partition.InstanceType] >= capacityPerType {
+		return nil
 	}
 	group = &V2Group{Partition: partition, Labels: copyLabels(labels)}
 	c.windows[key] = group
+	c.windowCount[partition.InstanceType]++
 	return group
 }
 

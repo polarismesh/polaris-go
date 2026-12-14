@@ -18,6 +18,7 @@ package prometheus
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/polarismesh/polaris-go/pkg/plugin"
@@ -43,7 +44,8 @@ type Config struct {
 	PortStr  string        `yaml:"metricPort"`
 	port     int           `yaml:"-"`
 	Interval time.Duration `yaml:"interval"`
-	Address  string        `yaml:"address"`
+	// Address is the Pushgateway HTTP(S) base URL, optionally including a proxy path, or host:port.
+	Address string `yaml:"address"`
 	// pushgateway 服务发现配置：仅 push 模式 + address 为空时生效，
 	// 通过 Polaris 服务发现懒解析地址。
 	PushGatewayNamespace string `yaml:"pushGatewayNamespace"`
@@ -62,6 +64,13 @@ type Config struct {
 func (c *Config) Verify() error {
 	if c.ReportVersion != 0 && c.ReportVersion != 1 && c.ReportVersion != 2 {
 		return fmt.Errorf("prometheus reportVersion must be 1 or 2, got %d", c.ReportVersion)
+	}
+	if c.Interval < 0 {
+		return fmt.Errorf("prometheus interval must be positive, got %s", c.Interval)
+	}
+	if c.Type == _metricsPush && strings.TrimSpace(c.Address) != "" {
+		_, err := parsePushGatewayAddress(c.Address)
+		return err
 	}
 	return nil
 }

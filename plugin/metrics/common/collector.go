@@ -121,6 +121,23 @@ func (src *StatInfoRevisionCollector) GetCurrentRevision() int64 {
 	return atomic.LoadInt64(&src.currentRevision)
 }
 
+// PublishAndAdvance takes a snapshot, opens the next window, and publishes the snapshot.
+// It reports whether the published revision had new samples.
+func (src *StatInfoRevisionCollector) PublishAndAdvance(metricVecCaches map[string]*prometheus.GaugeVec) bool {
+	src.mutex.Lock()
+	revision := src.IncRevision() - 1
+	values := src.CollectValues()
+	for _, metric := range values {
+		if metricRevision, ok := metric.(*StatRevisionMetric); ok && metricRevision.GetRevision() < revision-RevisionMaxScope {
+			src.RemoveStatMetric(metric.GetSignature())
+		}
+	}
+	src.mutex.Unlock()
+	// Collection replaces metrics from older revisions, so these values can
+	// be published without holding the collection lock.
+	return publishStatValues(metricVecCaches, values, revision, nil)
+}
+
 func (src *StatInfoRevisionCollector) CollectStatInfo(info interface{}, metricLabels map[string]string,
 	strategies []MetricValueAggregationStrategy, order []string) {
 	if len(strategies) == 0 {
@@ -129,6 +146,7 @@ func (src *StatInfoRevisionCollector) CollectStatInfo(info interface{}, metricLa
 	src.mutex.Lock()
 	defer src.mutex.Unlock()
 
+	revision := src.GetCurrentRevision()
 	for i := range strategies {
 		strategy := strategies[i]
 		metricsName := strategy.GetStrategyName()
@@ -137,10 +155,11 @@ func (src *StatInfoRevisionCollector) CollectStatInfo(info interface{}, metricLa
 		_, useAvg := strategy.(AvgMetricValueAggregationStrategy)
 
 		signatureValue := src.metricContainer.GetValue(signature)
-		if signatureValue == nil {
-			stateMetric := NewStatRevisionMetric(metricsName, labels, signature, src.GetCurrentRevision())
+		revisionMetric, ok := signatureValue.(*StatRevisionMetric)
+		if signatureValue == nil || (ok && revisionMetric.GetRevision() != revision) {
+			stateMetric := NewStatRevisionMetric(metricsName, labels, signature, revision)
 			if useAvg {
-				stateMetric = NewAvgStatRevisionMetric(metricsName, labels, signature, src.GetCurrentRevision())
+				stateMetric = NewAvgStatRevisionMetric(metricsName, labels, signature, revision)
 			}
 			initVal := int64(strategy.InitMetricValue(info))
 			stateMetric.Set(initVal)
@@ -148,16 +167,9 @@ func (src *StatInfoRevisionCollector) CollectStatInfo(info interface{}, metricLa
 			continue
 		}
 
-		revisionMetrics, ok := signatureValue.(*StatRevisionMetric)
-		if !ok {
-			continue
+		if ok {
+			strategy.UpdateMetricValue(revisionMetric, info)
 		}
-		if revisionMetrics.GetRevision() != src.GetCurrentRevision() {
-			revisionMetrics.Set(int64(strategy.InitMetricValue(info)))
-			revisionMetrics.UpdateRevision(src.GetCurrentRevision())
-			continue
-		}
-		strategy.UpdateMetricValue(revisionMetrics, info)
 	}
 }
 
@@ -175,35 +187,38 @@ const (
 
 func PutDataFromContainerInOrder(metricVecCaches map[string]*prometheus.GaugeVec, collector StatCollector,
 	currentRevision int64) {
-	values := collector.CollectValues()
-	for i := range values {
-		metricValue := values[i]
-		gauge, ok := metricVecCaches[metricValue.MetricName()]
+	publishStatValues(metricVecCaches, collector.CollectValues(), currentRevision, collector.RemoveStatMetric)
+}
+
+func publishStatValues(metricVecCaches map[string]*prometheus.GaugeVec, values []StatMetric,
+	currentRevision int64, removeExpired func(int64)) (hasData bool) {
+	for _, metricValue := range values {
+		vec, ok := metricVecCaches[metricValue.MetricName()]
 		if !ok {
 			continue
 		}
-		canReport := true
-		switch rs := metricValue.(type) {
-		case *StatRevisionMetric:
-			// currentRevision==0 表示永不过期（熔断 gauge 等状态指标），跳过版本过期清零逻辑
-			if currentRevision > 0 && rs.GetRevision() < currentRevision-RevisionMaxScope {
-				// 如果连续两个版本还没有数据，就清除该数据
-				gauge.Delete(rs.GetLabels())
-				collector.RemoveStatMetric(rs.GetSignature())
-				canReport = false
+		stale := false
+		if rs, ok := metricValue.(*StatRevisionMetric); ok && currentRevision > 0 {
+			revision := rs.GetRevision()
+			if revision < currentRevision-RevisionMaxScope {
+				vec.Delete(rs.GetLabels())
+				if removeExpired != nil {
+					removeExpired(rs.GetSignature())
+				}
 				continue
 			}
-			// currentRevision==0 表示永不过期（熔断 gauge 等状态指标），跳过版本过期清零逻辑
-			if currentRevision > 0 && rs.GetRevision() < currentRevision {
-				// 如果版本为老版本，则清零数据
-				gauge.Delete(rs.GetLabels())
-				gauge.With(rs.GetLabels()).Set(0)
-				canReport = false
-				continue
-			}
+			stale = revision < currentRevision
 		}
-		if canReport {
-			gauge.With(metricValue.GetLabels()).Set(float64(metricValue.GetValue()))
+		gauge, err := vec.GetMetricWith(metricValue.GetLabels())
+		if err != nil {
+			continue
 		}
+		if stale {
+			gauge.Set(0)
+			continue
+		}
+		gauge.Set(metricValue.GetValue())
+		hasData = true
 	}
+	return hasData
 }

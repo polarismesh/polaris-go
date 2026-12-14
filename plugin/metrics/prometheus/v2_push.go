@@ -22,11 +22,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -42,16 +40,14 @@ const (
 	v2HeaderBatchID         = "X-Polaris-Metrics-Batch-ID"
 	v2HeaderCompletedMinute = "X-Polaris-Metrics-Completed-Minute"
 
-	v2PushQueueCapacity       = 64
-	v2ActiveWindowCapacity    = 1024
-	v2PushRequestTimeout      = 5 * time.Second
-	v2PushInitialBackoff      = time.Second
-	v2PushMaxBackoff          = 30 * time.Second
-	v2PushErrorLogInterval    = 30 * time.Second
-	v2PushContentType         = "text/plain; version=0.0.4; charset=utf-8"
-	v2PushPathPrefix          = "/metrics/job/polaris-client/callee_instance_type/"
-	v2PushCloseAttemptTimeout = 5 * time.Second
+	v2PushQueueCapacity  = 64
+	v2PushInitialBackoff = time.Second
+	v2PushMaxBackoff     = 30 * time.Second
+	v2PushContentType    = "text/plain; version=0.0.4; charset=utf-8"
+	v2PushPathPrefix     = "/metrics/job/" + _defaultJobName + "/" + statcommon.CalleeInstanceType + "/"
 )
+
+var v2PushTypes = [...]model.InstanceType{model.InstanceTypeMCP, model.InstanceTypeAgent}
 
 // v2PushBatch 是一个已封存且内容固定的 v2 推送批次。
 type v2PushBatch struct {
@@ -59,7 +55,6 @@ type v2PushBatch struct {
 	minute       int64
 	id           string
 	body         []byte
-	groups       []statcommon.V2Group
 	attempts     int
 	nextAttempt  time.Time
 }
@@ -70,31 +65,42 @@ type v2PushManager struct {
 	sdkContextID string
 	client       *http.Client
 	startedAt    int64
-	sequence     atomic.Uint64
+	sequence     uint64 // owned by the sealer
 
 	mutex   sync.Mutex
 	address string
 	queues  map[model.InstanceType][]*v2PushBatch
+	wake    map[model.InstanceType]chan struct{}
 
-	sendMutex sync.Mutex
-	logMutex  sync.Mutex
+	logMutex    sync.Mutex
+	failureLogs map[v2PushFailure]time.Time
+	drops       windowDropLogger
+}
 
-	lastErr    string
-	lastErrLog time.Time
-
-	lastDropped    uint64
-	lastDroppedLog time.Time
-	droppedMutex   sync.Mutex
+type v2PushFailure struct {
+	instanceType model.InstanceType
+	reason       string
 }
 
 func newV2PushManager(reporter *PrometheusReporter, sdkContextID string) *v2PushManager {
-	return &v2PushManager{
+	m := &v2PushManager{
 		reporter:     reporter,
 		sdkContextID: sdkContextID,
-		client:       &http.Client{Timeout: v2PushRequestTimeout},
-		startedAt:    time.Now().UnixNano(),
-		queues:       map[model.InstanceType][]*v2PushBatch{},
+		client: &http.Client{
+			Timeout: pushRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		startedAt:   time.Now().UnixNano(),
+		queues:      make(map[model.InstanceType][]*v2PushBatch, len(v2PushTypes)),
+		wake:        make(map[model.InstanceType]chan struct{}, len(v2PushTypes)),
+		failureLogs: make(map[v2PushFailure]time.Time),
 	}
+	for _, instanceType := range v2PushTypes {
+		m.wake[instanceType] = make(chan struct{}, 1)
+	}
+	return m
 }
 
 func (m *v2PushManager) setAddress(address string) {
@@ -109,172 +115,249 @@ func (m *v2PushManager) hasAddress() bool {
 	return m.address != ""
 }
 
-// tick 封存当前窗口并发送到期批次。地址未就绪时不封存，数据继续留在活动窗口。
-func (m *v2PushManager) tick() {
+// run seals on the reporting interval independently of network I/O.
+func (m *v2PushManager) run(ctx context.Context, interval time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wait := m.startSenders(ctx, false)
+		defer wait()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				if m.hasAddress() {
+					m.seal()
+				} else {
+					m.logWindowDrops()
+				}
+			}
+		}
+	}()
+	return done
+}
+
+// flush runs after the normal senders have stopped. It also seals groups that
+// could not previously be queued because a type's queue was full.
+func (m *v2PushManager) flush(ctx context.Context) {
 	if !m.hasAddress() {
 		return
 	}
-	m.seal()
-	m.sendDue(context.Background(), time.Now(), false)
+	for ctx.Err() == nil {
+		m.seal()
+		wait := m.startSenders(ctx, true)
+		wait()
+		if m.activeGroups() == 0 {
+			return
+		}
+	}
 }
 
-// close 在限定时间内尝试发送全部已封存和待重试批次。
-func (m *v2PushManager) close() {
-	if !m.hasAddress() {
+func (m *v2PushManager) startSenders(ctx context.Context, drain bool) func() {
+	var group sync.WaitGroup
+	for _, instanceType := range v2PushTypes {
+		group.Add(1)
+		go func(instanceType model.InstanceType) {
+			defer group.Done()
+			m.runSender(ctx, instanceType, drain)
+		}(instanceType)
+	}
+	return group.Wait
+}
+
+func (m *v2PushManager) runSender(ctx context.Context, instanceType model.InstanceType, drain bool) {
+	wake := m.wake[instanceType]
+	for ctx.Err() == nil {
+		next := m.sendDue(ctx, instanceType, time.Now())
+		if next.IsZero() {
+			if drain {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			continue
+		}
+		timer := time.NewTimer(time.Until(next))
+		select {
+		case <-ctx.Done():
+		case <-wake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+func (m *v2PushManager) activeGroups() int {
+	if m.reporter != nil && m.reporter.v2Collector != nil {
+		return m.reporter.v2Collector.Len()
+	}
+	return 0
+}
+
+func (m *v2PushManager) logRemaining() {
+	if m.reporter == nil {
 		return
 	}
-	m.seal()
-	ctx, cancel := context.WithTimeout(context.Background(), v2PushCloseAttemptTimeout)
-	defer cancel()
-	for {
-		if m.sendDue(ctx, time.Now(), false) {
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
+	mcp, agent := m.queueDepth(model.InstanceTypeMCP), m.queueDepth(model.InstanceTypeAgent)
+	active := m.activeGroups()
+	if mcp+agent+active > 0 {
+		m.reporter.logCtx.GetStatReportLogger().Warnf(
+			"[metrics][push][v2] closing with unsent metrics, mcp_batches=%d agent_batches=%d active_groups=%d",
+			mcp, agent, active)
 	}
 }
 
+func (m *v2PushManager) logWindowDrops() {
+	if m.reporter != nil && m.reporter.v2Collector != nil {
+		m.drops.report(m.reporter.logCtx.GetStatReportLogger(), _metricsPush, m.reporter.v2Collector.Dropped())
+	}
+}
+
+// seal is owned by the ticker until shutdown, then by flush.
 func (m *v2PushManager) seal() {
 	if m.reporter == nil || m.reporter.v2Collector == nil {
 		return
 	}
-	m.droppedMutex.Lock()
-	dropped := m.reporter.v2Collector.Dropped()
-	if dropped > m.lastDropped && time.Since(m.lastDroppedLog) >= v2PushErrorLogInterval &&
-		m.reporter.logCtx != nil {
-		m.reporter.logCtx.GetStatReportLogger().Errorf(
-			"[metrics][push][v2] active window capacity reached, dropped %d new label groups", dropped)
-		m.lastDropped = dropped
-		m.lastDroppedLog = time.Now()
-	}
-	m.droppedMutex.Unlock()
-	groups := m.reporter.v2Collector.Seal()
-	if len(groups) == 0 {
-		return
-	}
-	byPartition := map[string][]statcommon.V2Group{}
+	collector := m.reporter.v2Collector
+	defer m.logWindowDrops()
+
+	groups := collector.Seal()
+	byPartition := map[statcommon.V2Partition][]statcommon.V2Group{}
+	var partitions []statcommon.V2Partition
 	for _, group := range groups {
-		instanceType := model.NormalizeInstanceType(model.InstanceType(group.Partition.InstanceType))
+		partition := group.Partition
+		instanceType := model.NormalizeInstanceType(model.InstanceType(partition.InstanceType))
 		if instanceType == model.InstanceTypeMicroservice {
-			// v2 Push 只承载 MCP 和 Agent，普通微服务继续走 v1。
 			continue
 		}
-		key := string(instanceType) + "\x1f" + strconv.FormatInt(group.Partition.Minute, 10)
-		byPartition[key] = append(byPartition[key], group)
+		partition.InstanceType = string(instanceType)
+		if len(byPartition[partition]) == 0 {
+			partitions = append(partitions, partition)
+		}
+		byPartition[partition] = append(byPartition[partition], group)
 	}
-	keys := make([]string, 0, len(byPartition))
-	for key := range byPartition {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		partitionGroups := byPartition[key]
-		sort.SliceStable(partitionGroups, func(i, j int) bool {
-			return statcommon.LabelsKey(partitionGroups[i].Labels, statcommon.ServiceCallLabelOrder) <
-				statcommon.LabelsKey(partitionGroups[j].Labels, statcommon.ServiceCallLabelOrder)
-		})
-		instanceType := model.NormalizeInstanceType(model.InstanceType(partitionGroups[0].Partition.InstanceType))
+	for _, partition := range partitions {
+		partitionGroups := byPartition[partition]
+		instanceType := model.InstanceType(partition.InstanceType)
+		if m.queueDepth(instanceType) >= v2PushQueueCapacity {
+			collector.Merge(partitionGroups, statcommon.DefaultV2WindowCapacity)
+			m.logFailure(instanceType, "queue_full", fmt.Sprintf("deferred_groups=%d", len(partitionGroups)))
+			continue
+		}
 		body, err := encodeV2Batch(partitionGroups)
 		if err != nil {
-			m.logError(fmt.Errorf("encode v2 batch: %w", err))
-			m.reporter.v2Collector.Merge(partitionGroups, v2ActiveWindowCapacity)
+			m.logFailure(instanceType, "encode", err.Error())
 			continue
 		}
-		batch := &v2PushBatch{
+		m.enqueue(&v2PushBatch{
 			instanceType: instanceType,
-			minute:       partitionGroups[0].Partition.Minute,
+			minute:       partition.Minute,
 			id:           m.nextBatchID(),
 			body:         body,
-			groups:       partitionGroups,
-		}
-		m.enqueue(batch)
+		})
 	}
 }
 
 func (m *v2PushManager) nextBatchID() string {
-	return strconv.FormatInt(m.startedAt, 10) + "-" + strconv.FormatUint(m.sequence.Add(1), 10)
+	m.sequence++
+	return strconv.FormatInt(m.startedAt, 10) + "-" + strconv.FormatUint(m.sequence, 10)
+}
+
+func (m *v2PushManager) queueDepth(instanceType model.InstanceType) int {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	return len(m.queues[instanceType])
 }
 
 func (m *v2PushManager) enqueue(batch *v2PushBatch) {
 	m.mutex.Lock()
-	queue := m.queues[batch.instanceType]
-	if len(queue) < v2PushQueueCapacity {
-		m.queues[batch.instanceType] = append(queue, batch)
-		m.mutex.Unlock()
-		return
-	}
+	m.queues[batch.instanceType] = append(m.queues[batch.instanceType], batch)
 	m.mutex.Unlock()
-
-	// 队列满时把尚未发送的数据合并回有界活动窗口，下一周期重新封存。
-	dropped := m.reporter.v2Collector.Merge(batch.groups, v2ActiveWindowCapacity)
-	if len(dropped) > 0 {
-		m.logError(fmt.Errorf("v2 active window capacity reached, dropped %d groups for %s",
-			len(dropped), batch.instanceType))
+	select {
+	case m.wake[batch.instanceType] <- struct{}{}:
+	default:
 	}
 }
 
-// sendDue 发送所有到期批次。force 为 true 时忽略退避时间。
-// 返回 true 表示当前没有待发送或待重试批次。
-func (m *v2PushManager) sendDue(ctx context.Context, now time.Time, force bool) bool {
-	m.sendMutex.Lock()
-	defer m.sendMutex.Unlock()
-
+// sendDue is called by the sole sender for this type and returns the earliest retry time.
+func (m *v2PushManager) sendDue(ctx context.Context, instanceType model.InstanceType, now time.Time) (next time.Time) {
 	m.mutex.Lock()
 	address := m.address
-	queues := make(map[model.InstanceType][]*v2PushBatch, len(m.queues))
-	for instanceType, queue := range m.queues {
-		queues[instanceType] = append([]*v2PushBatch(nil), queue...)
-	}
+	queue := append([]*v2PushBatch(nil), m.queues[instanceType]...)
 	m.mutex.Unlock()
 	if address == "" {
-		return false
+		return time.Time{}
 	}
 
-	allDone := true
-	for instanceType, queue := range queues {
-		for _, batch := range queue {
-			if ctx.Err() != nil {
-				return false
-			}
-			if !force && !batch.nextAttempt.IsZero() && now.Before(batch.nextAttempt) {
-				allDone = false
-				continue
-			}
-			status, err := m.sendBatch(ctx, address, batch)
-			switch {
-			case err == nil && status >= http.StatusOK && status < http.StatusMultipleChoices:
-				m.removeBatch(instanceType, batch.id)
-			case err != nil || isRetryableV2Status(status):
-				batch.attempts++
-				batch.nextAttempt = now.Add(v2Backoff(batch.attempts))
-				allDone = false
-				if err != nil {
-					m.logError(fmt.Errorf("send v2 batch %s: %w", batch.id, err))
-				} else {
-					m.logError(fmt.Errorf("send v2 batch %s: HTTP %d", batch.id, status))
-				}
-			default:
-				m.removeBatch(instanceType, batch.id)
-				m.logError(fmt.Errorf("drop v2 batch %s: permanent HTTP %d", batch.id, status))
-			}
+	for _, batch := range queue {
+		if ctx.Err() != nil {
+			return time.Time{}
+		}
+		attempt := batch.nextAttempt
+		if !attempt.After(now) {
+			attempt = m.attemptBatch(ctx, address, batch)
+		}
+		if !attempt.IsZero() && (next.IsZero() || attempt.Before(next)) {
+			next = attempt
 		}
 	}
-	return allDone
+	return next
 }
 
-func (m *v2PushManager) removeBatch(instanceType model.InstanceType, batchID string) {
+func (m *v2PushManager) attemptBatch(ctx context.Context, address string, batch *v2PushBatch) time.Time {
+	status, err := m.sendBatch(ctx, address, batch)
+	instanceType := batch.instanceType
+	if err == nil && (status == http.StatusOK || status == http.StatusAccepted) {
+		m.removeBatch(batch)
+		return time.Time{}
+	}
+	if ctx.Err() != nil {
+		return time.Time{}
+	}
+
+	var category, detail string
+	switch {
+	case err != nil:
+		category, detail = "transport", err.Error()
+	case isRetryableV2Status(status):
+		category, detail = "retryable_http", strconv.Itoa(status)
+	case status >= http.StatusMultipleChoices && status < http.StatusBadRequest:
+		category, detail = "redirect", strconv.Itoa(status)
+	case status >= http.StatusBadRequest && status < http.StatusInternalServerError:
+		m.removeBatch(batch)
+		m.logFailure(instanceType, "rejected", fmt.Sprintf("batch_id=%s http_status=%d", batch.id, status))
+		return time.Time{}
+	default:
+		category, detail = "unexpected_status", strconv.Itoa(status)
+	}
+	batch.attempts++
+	backoff := v2Backoff(batch.attempts)
+	batch.nextAttempt = time.Now().Add(backoff)
+	m.logFailure(instanceType, category, fmt.Sprintf("batch_id=%s attempts=%d retry_in=%s response=%s",
+		batch.id, batch.attempts, backoff, detail))
+	return batch.nextAttempt
+}
+
+func (m *v2PushManager) removeBatch(batch *v2PushBatch) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	queue := m.queues[instanceType]
-	for i, batch := range queue {
-		if batch.id != batchID {
-			continue
+	queue := m.queues[batch.instanceType]
+	for i, pending := range queue {
+		if pending == batch {
+			copy(queue[i:], queue[i+1:])
+			queue[len(queue)-1] = nil
+			m.queues[batch.instanceType] = queue[:len(queue)-1]
+			return
 		}
-		m.queues[instanceType] = append(queue[:i], queue[i+1:]...)
-		return
 	}
 }
 
@@ -302,20 +385,36 @@ func (m *v2PushManager) sendBatch(ctx context.Context, address string, batch *v2
 }
 
 func v2PushURL(address string, instanceType model.InstanceType) (string, error) {
-	address = strings.TrimSpace(address)
-	if address == "" {
-		return "", fmt.Errorf("v2 pushgateway address is empty")
+	target, err := parsePushGatewayAddress(address)
+	if err != nil {
+		return "", err
 	}
+	suffix := v2PushPathPrefix + string(model.NormalizeInstanceType(instanceType))
+	base := strings.TrimSuffix(target.EscapedPath(), "/")
+	target.RawPath = base + suffix
+	target.Path, err = url.PathUnescape(target.RawPath)
+	if err != nil {
+		return "", fmt.Errorf("parse pushgateway base path: %w", err)
+	}
+	return target.String(), nil
+}
+
+func parsePushGatewayAddress(address string) (*url.URL, error) {
+	address = strings.TrimSpace(address)
 	if !strings.Contains(address, "://") {
 		address = "http://" + address
 	}
 	target, err := url.Parse(address)
 	if err != nil {
-		return "", fmt.Errorf("parse v2 pushgateway address: %w", err)
+		return nil, fmt.Errorf("parse pushgateway address: %w", err)
 	}
-	target.Path = v2PushPathPrefix + string(model.NormalizeInstanceType(instanceType))
-	target.RawQuery = ""
-	return target.String(), nil
+	if (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
+		return nil, fmt.Errorf("pushgateway address must specify an HTTP or HTTPS host")
+	}
+	if target.RawQuery != "" || target.ForceQuery || strings.Contains(address, "#") {
+		return nil, fmt.Errorf("pushgateway address must not contain a query or fragment")
+	}
+	return target, nil
 }
 
 func isRetryableV2Status(status int) bool {
@@ -337,30 +436,38 @@ func v2Backoff(attempts int) time.Duration {
 	return backoff
 }
 
-func (m *v2PushManager) logError(err error) {
-	if err == nil || m.reporter == nil || m.reporter.logCtx == nil {
+func (m *v2PushManager) logFailure(instanceType model.InstanceType, reason, detail string) {
+	if m.reporter == nil {
 		return
 	}
+	key := v2PushFailure{instanceType: instanceType, reason: reason}
 	m.logMutex.Lock()
-	defer m.logMutex.Unlock()
-	message := err.Error()
 	now := time.Now()
-	if message == m.lastErr && now.Sub(m.lastErrLog) < v2PushErrorLogInterval {
+	if now.Sub(m.failureLogs[key]) < pushErrLogInterval {
+		m.logMutex.Unlock()
 		return
 	}
-	if m.lastErr == "" {
-		m.reporter.logCtx.GetStatReportLogger().Errorf("[metrics][push][v2] %s", message)
-	} else {
-		m.reporter.logCtx.GetStatReportLogger().Warnf("[metrics][push][v2] %s", message)
-	}
-	m.lastErr = message
-	m.lastErrLog = now
+	m.failureLogs[key] = now
+	m.logMutex.Unlock()
+	m.reporter.logCtx.GetStatReportLogger().Warnf("[metrics][push][v2] type=%s reason=%s queue_depth=%d %s",
+		instanceType, reason, m.queueDepth(instanceType), detail)
 }
 
 // encodeV2Batch 生成 Prometheus 0.0.4 Gauge 文本。
 // URL 已携带实例类型，因此正文移除 callee_instance_type 和 metric_name。
 func encodeV2Batch(groups []statcommon.V2Group) ([]byte, error) {
 	labelOrder := v2BodyLabelOrder()
+	groupValues := make([]map[string]float64, len(groups))
+	groupLabels := make([][]*dto.LabelPair, len(groups))
+	for i, group := range groups {
+		groupValues[i] = group.Values()
+		labels := make([]*dto.LabelPair, 0, len(labelOrder))
+		for _, name := range labelOrder {
+			labelName, labelValue := name, group.Labels[name]
+			labels = append(labels, &dto.LabelPair{Name: &labelName, Value: &labelValue})
+		}
+		groupLabels[i] = labels
+	}
 	families := make([]*dto.MetricFamily, 0, len(statcommon.V2ServiceCallMetricNames))
 	for _, metricName := range statcommon.V2ServiceCallMetricNames {
 		family := &dto.MetricFamily{}
@@ -370,20 +477,15 @@ func encodeV2Batch(groups []statcommon.V2Group) ([]byte, error) {
 		family.Name = &familyName
 		family.Help = &familyHelp
 		family.Type = &familyType
-		for _, group := range groups {
-			value, ok := group.Values()[metricName]
+		for i, values := range groupValues {
+			value, ok := values[metricName]
 			if !ok {
 				continue
 			}
-			metric := &dto.Metric{}
-			for _, labelName := range labelOrder {
-				labelKey := labelName
-				labelValue := group.Labels[labelName]
-				metric.Label = append(metric.Label, &dto.LabelPair{Name: &labelKey, Value: &labelValue})
-			}
-			gaugeValue := value
-			metric.Gauge = &dto.Gauge{Value: &gaugeValue}
-			family.Metric = append(family.Metric, metric)
+			family.Metric = append(family.Metric, &dto.Metric{
+				Label: groupLabels[i],
+				Gauge: &dto.Gauge{Value: &value},
+			})
 		}
 		if len(family.Metric) == 0 {
 			continue

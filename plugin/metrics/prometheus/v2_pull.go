@@ -34,7 +34,7 @@ func newV2PullExporter(metricVecs map[string]*prometheus.GaugeVec) *v2PullExport
 }
 
 // apply 写入本周期快照，删除上一周期有而本周期没有的序列。
-func (e *v2PullExporter) apply(groups []statcommon.V2Group) {
+func (e *v2PullExporter) apply(groups []statcommon.V2Group) (skipped int) {
 	current := make(map[string]map[string]map[string]string, len(e.metricVecs))
 	for _, group := range groups {
 		for name, value := range group.Values() {
@@ -47,7 +47,12 @@ func (e *v2PullExporter) apply(groups []statcommon.V2Group) {
 				labels[key] = val
 			}
 			labels[statcommon.MetricNameLabel] = name
-			vec.With(labels).Set(value)
+			gauge, err := vec.GetMetricWith(labels)
+			if err != nil {
+				skipped++
+				break
+			}
+			gauge.Set(value)
 			if current[name] == nil {
 				current[name] = map[string]map[string]string{}
 			}
@@ -66,4 +71,5 @@ func (e *v2PullExporter) apply(groups []statcommon.V2Group) {
 		}
 	}
 	e.exported = current
+	return skipped
 }

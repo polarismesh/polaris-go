@@ -18,6 +18,7 @@ package prometheus
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,7 @@ import (
 
 	polarislog "github.com/polarismesh/polaris-go/pkg/log"
 	"github.com/polarismesh/polaris-go/pkg/model"
+	"github.com/polarismesh/polaris-go/pkg/plugin"
 	statcommon "github.com/polarismesh/polaris-go/plugin/metrics/common"
 )
 
@@ -64,6 +66,10 @@ func newV2Reporter(t *testing.T, mode string) *PrometheusReporter {
 	}
 	reporter.logCtx.Init()
 	require.NoError(t, reporter.initServiceCallGroups())
+	require.NoError(t, initSampleMapping(reporter.registry, reporter.metricVecCaches,
+		statcommon.RateLimitStrategy, statcommon.RateLimitLabelOrder))
+	require.NoError(t, initSampleMapping(reporter.registry, reporter.metricVecCaches,
+		statcommon.CircuitBreakerStrategy, statcommon.CircuitBreakerLabelOrder))
 	require.NoError(t, reporter.initV2())
 	// 避免 ReportStat 启动真实 Pull/Push action。
 	reporter.once.Do(func() {})
@@ -127,6 +133,27 @@ func TestV2PullExportsSevenMetricsAndClearsMissingSeries(t *testing.T) {
 	samples = gatherSamples(t, reporter.gatherer())
 	for _, metricName := range statcommon.V2ServiceCallMetricNames {
 		assert.Empty(t, samples[metricName], "%s 应清理上一周期序列", metricName)
+	}
+}
+
+func TestV2PullContinuesAfterInvalidLabels(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPull)
+	reportCall := func(service, tool string) {
+		t.Helper()
+		result := newSuccessCall(service, model.InstanceTypeMCP, tool, time.Millisecond)
+		labels := statcommon.ConvertInsGaugeToLabels(result, reporter.clientIP)
+		reporter.v2Collector.Observe(result, labels, reporter.v2Partition(result))
+	}
+	reportCall("expired", "search")
+	reporter.applyV2Pull()
+
+	reportCall("a-invalid", "\xff")
+	reportCall("b-valid", "search")
+	require.NotPanics(t, reporter.applyV2Pull)
+	samples := gatherSamples(t, reporter.gatherer())
+	for _, name := range statcommon.V2ServiceCallMetricNames {
+		require.Len(t, samples[name], 1)
+		assert.Equal(t, "b-valid", samples[name][0].labels[statcommon.CalleeService])
 	}
 }
 
@@ -200,7 +227,10 @@ func TestV2PushSeparatesTypesAndKeepsBatchMetadata(t *testing.T) {
 	t.Cleanup(server.Close)
 	manager := newV2PushManager(reporter, testSDKContextID)
 	manager.setAddress(server.URL)
-	manager.tick()
+	manager.seal()
+	for _, instanceType := range v2PushTypes {
+		assert.True(t, manager.sendDue(context.Background(), instanceType, time.Now()).IsZero())
+	}
 
 	requests := receiver.snapshot()
 	require.Len(t, requests, 2, "MCP 和 Agent 各一个 v2 批次，普通微服务不进入 v2")
@@ -235,7 +265,7 @@ func TestV2PushSeparatesTypesAndKeepsBatchMetadata(t *testing.T) {
 	assert.Equal(t, "", agentSamples[statcommon.MetricsNameUpstreamRequestTotal][0].labels[statcommon.CalleeTool])
 
 	// 普通微服务仍进入 v1 collector。
-	reporter.aggregateServiceCallGroups()
+	reporter.publishServiceCallGroups()
 	legacy := gatherSamples(t, reporter.serviceCallGroupFor(model.InstanceTypeMicroservice).registry)
 	require.Len(t, legacy[statcommon.MetricsNameUpstreamRequestTotal], 1)
 	assert.Equal(t, "order-svc", legacy[statcommon.MetricsNameUpstreamRequestTotal][0].labels[statcommon.CalleeService])
@@ -255,12 +285,14 @@ func TestV2PushRetriesSameBatch(t *testing.T) {
 	t.Cleanup(server.Close)
 	manager := newV2PushManager(reporter, testSDKContextID)
 	manager.setAddress(server.URL)
-	manager.tick()
-	require.False(t, manager.sendDue(context.Background(), time.Now(), false), "退避期内不应立即重试")
+	manager.seal()
+	retryAt := manager.sendDue(context.Background(), model.InstanceTypeMCP, time.Now())
+	require.False(t, retryAt.IsZero())
+	assert.Equal(t, retryAt, manager.sendDue(context.Background(), model.InstanceTypeMCP, retryAt.Add(-time.Millisecond)))
 
 	requests := receiver.snapshot()
 	require.Len(t, requests, 1)
-	require.True(t, manager.sendDue(context.Background(), time.Now().Add(2*time.Second), false))
+	require.True(t, manager.sendDue(context.Background(), model.InstanceTypeMCP, retryAt).IsZero())
 	requests = receiver.snapshot()
 	require.Len(t, requests, 2)
 	assert.Equal(t, requests[0].path, requests[1].path)
@@ -283,12 +315,338 @@ func TestV2PushHonorsCanceledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.False(t, manager.sendDue(ctx, time.Now(), false))
+	manager.sendDue(ctx, model.InstanceTypeMCP, time.Now())
 	assert.Empty(t, receiver.snapshot(), "已取消的关闭流程不得再发请求")
+	assert.Equal(t, 1, manager.queueDepth(model.InstanceTypeMCP))
+}
+
+func TestV2PushUsesBasePathAndDoesNotFollowRedirect(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	require.NoError(t, reporter.ReportStat(model.ServiceStat,
+		newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)))
+
+	requests := make(chan pushRequest, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- pushRequest{method: r.Method, path: r.URL.EscapedPath()}
+		if r.Method == http.MethodPut {
+			http.Redirect(w, r, "/other", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	manager := newV2PushManager(reporter, testSDKContextID)
+	manager.setAddress(server.URL + "/proxy%2Fmonitoring/")
+	manager.seal()
+	next := manager.sendDue(context.Background(), model.InstanceTypeMCP, time.Now())
+
+	require.Len(t, requests, 1)
+	request := <-requests
+	assert.Equal(t, http.MethodPut, request.method)
+	assert.Equal(t, "/proxy%2Fmonitoring"+testMCPPushPath, request.path)
+	assert.Equal(t, 1, manager.queueDepth(model.InstanceTypeMCP))
+	assert.False(t, next.IsZero())
+}
+
+func TestReportStatRejectsInvalidLabels(t *testing.T) {
+	for _, mode := range []string{_metricsPull, _metricsPush} {
+		t.Run(mode, func(t *testing.T) {
+			reporter := newV2Reporter(t, mode)
+			call := newSuccessCall("search-mcp", model.InstanceTypeMCP, "\xff", time.Millisecond)
+			require.ErrorContains(t, reporter.ReportStat(model.ServiceStat, call), statcommon.CalleeTool)
+			call.ToolName = "search"
+			call.Method = "\xfe"
+			require.ErrorContains(t, reporter.ReportStat(model.ServiceStat, call), statcommon.CalleeMethod)
+			assert.Zero(t, reporter.v2Collector.Len())
+		})
+	}
+}
+
+func TestV2PushKeepsRateLimitAndCircuitBreakerInLegacyGroup(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	var requests []pushRequest
+	action := newV2PushAction(t, reporter, func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		requests = append(requests, pushRequest{method: req.Method, path: req.URL.Path, body: body})
+		return acceptedPushResponse(), nil
+	})
+	breaker := &model.CircuitBreakGauge{
+		CalleeService: &model.ServiceKey{Namespace: "Production", Service: "order-svc"},
+		Level:         "SERVICE",
+		CBStatus:      model.NewCircuitBreakerStatus("breaker", model.Open, time.Now()),
+	}
+	require.NoError(t, reporter.ReportStat(model.CircuitBreakStat, breaker))
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, reporter.ReportStat(model.RateLimitStat, &model.RateLimitGauge{
+			Namespace: "Production", Service: "order-svc", Result: model.QuotaResultOk,
+		}))
+		require.NoError(t, action.push(context.Background()))
+	}
+	require.Len(t, requests, 2)
+	for _, request := range requests {
+		assert.Equal(t, testLegacyPushPath, request.path)
+		values := legacyPushValues(t, request.body)
+		assert.Equal(t, float64(1), values[statcommon.MetricsNameRateLimitRequestTotal])
+		assert.Equal(t, float64(1), values[statcommon.MetricsNameCircuitBreakerOpen])
+	}
+}
+
+type pushWarningLogger struct {
+	v2NoopLogger
+	warnings []string
+}
+
+func (l *pushWarningLogger) Warnf(format string, args ...interface{}) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func TestV2DiagnosticsLimitFailuresByTypeAndReason(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	logger := &pushWarningLogger{}
+	polarislog.SetStatReportLogger(logger)
+	reporter.logCtx.Init()
+	manager := newV2PushManager(reporter, testSDKContextID)
+	manager.logFailure(model.InstanceTypeMCP, "retryable_http", "batch_id=first")
+	manager.logFailure(model.InstanceTypeMCP, "retryable_http", "batch_id=second")
+	manager.logFailure(model.InstanceTypeAgent, "retryable_http", "batch_id=third")
+	manager.logFailure(model.InstanceTypeMCP, "redirect", "batch_id=fourth")
+	require.Len(t, logger.warnings, 3)
+	assert.NotContains(t, logger.warnings[0], "batch_id=second")
+
+	var drops windowDropLogger
+	drops.report(logger, _metricsPull, 3)
+	drops.lastLog = time.Now().Add(-pushErrLogInterval)
+	drops.report(logger, _metricsPull, 3)
+	drops.report(logger, _metricsPull, 5)
+	require.Len(t, logger.warnings, 5)
+	assert.Contains(t, logger.warnings[3], "dropped_groups=3 dropped_total=3")
+	assert.Contains(t, logger.warnings[4], "dropped_groups=2 dropped_total=5")
+}
+
+type pushRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f pushRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	return f(req)
+}
+
+func acceptedPushResponse() *http.Response {
+	return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(bytes.NewReader(nil))}
+}
+
+func TestV2ResponseLossKeepsBatchAndNewCalls(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	manager := newV2PushManager(reporter, testSDKContextID)
+	manager.setAddress(testPushGateway)
+	now := time.Now()
+	call := newV2Call("search-mcp", model.InstanceTypeMCP, "search", model.RetSuccess, 0, 200, time.Millisecond, now)
+	require.NoError(t, reporter.ReportStat(model.ServiceStat, call))
+	var requests []v2PushRequest
+	var failedAt time.Time
+	manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		requests = append(requests, v2PushRequest{path: req.URL.Path, headers: req.Header.Clone(), body: body})
+		if len(requests) == 1 {
+			require.NoError(t, reporter.ReportStat(model.ServiceStat, call))
+			failedAt = time.Now()
+			return nil, io.ErrUnexpectedEOF
+		}
+		return acceptedPushResponse(), nil
+	})
+	manager.seal()
+	retryAt := manager.sendDue(context.Background(), model.InstanceTypeMCP, now)
+	assert.False(t, retryAt.Before(failedAt.Add(v2PushInitialBackoff)))
+	manager.seal()
+	require.True(t, manager.sendDue(context.Background(), model.InstanceTypeMCP, retryAt).IsZero())
+	require.Len(t, requests, 3)
+	assert.Equal(t, requests[0], requests[1])
+	assert.NotEqual(t, requests[0].headers.Get(v2HeaderBatchID), requests[2].headers.Get(v2HeaderBatchID))
+	assert.Equal(t, requests[0].body, requests[2].body)
+}
+
+func TestV2PushRequiresAnAcceptanceStatus(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusAccepted, http.StatusPartialContent, http.StatusBadRequest} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			reporter := newV2Reporter(t, _metricsPush)
+			require.NoError(t, reporter.ReportStat(model.ServiceStat,
+				newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)))
+			manager := newV2PushManager(reporter, testSDKContextID)
+			manager.setAddress(testPushGateway)
+			manager.client.Transport = pushRoundTripper(func(*http.Request) (*http.Response, error) {
+				response := acceptedPushResponse()
+				response.StatusCode = status
+				return response, nil
+			})
+			manager.seal()
+			next := manager.sendDue(context.Background(), model.InstanceTypeMCP, time.Now())
+			if status == http.StatusPartialContent {
+				assert.False(t, next.IsZero())
+				assert.Equal(t, 1, manager.queueDepth(model.InstanceTypeMCP))
+			} else {
+				assert.True(t, next.IsZero())
+				assert.Zero(t, manager.queueDepth(model.InstanceTypeMCP))
+			}
+		})
+	}
+}
+
+func TestV2FlushSealsGroupsDeferredByFullQueue(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	manager := newV2PushManager(reporter, testSDKContextID)
+	manager.setAddress(testPushGateway)
+	received := make(map[string]string)
+	manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
+		received[req.Header.Get(v2HeaderBatchID)] = req.Header.Get(v2HeaderCompletedMinute)
+		return acceptedPushResponse(), nil
+	})
+	start := time.Now().UTC().Truncate(time.Minute)
+	for i := 0; i <= v2PushQueueCapacity; i++ {
+		call := newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond).
+			SetCompletedAt(start.Add(time.Duration(i) * time.Minute))
+		require.NoError(t, reporter.ReportStat(model.ServiceStat, call))
+	}
+	manager.seal()
+	require.Equal(t, v2PushQueueCapacity, manager.queueDepth(model.InstanceTypeMCP))
+	require.Equal(t, 1, manager.activeGroups())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	manager.flush(ctx)
+
+	assert.Zero(t, manager.queueDepth(model.InstanceTypeMCP))
+	assert.Zero(t, manager.activeGroups())
+	assert.Len(t, received, v2PushQueueCapacity+1)
+	minutes := make(map[string]struct{}, len(received))
+	for _, minute := range received {
+		minutes[minute] = struct{}{}
+	}
+	assert.Len(t, minutes, v2PushQueueCapacity+1)
+}
+
+func newV2PushAction(t *testing.T, reporter *PrometheusReporter, transport pushRoundTripper) *PushAction {
+	t.Helper()
+	reporter.cfg.Interval = 10 * time.Millisecond
+	reporter.cfg.PushByInstanceType = true
+	action := &PushAction{
+		initCtx:  &plugin.InitContext{SDKContextID: testSDKContextID},
+		reporter: reporter,
+		cfg:      reporter.cfg,
+		v2:       newV2PushManager(reporter, testSDKContextID),
+	}
+	action.buildPushers(testPushGateway)
+	action.client.Transport = transport
+	action.v2.client.Transport = transport
+	return action
+}
+
+func waitForPushSignal(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for push request")
+	}
+}
+
+func TestSlowV2PushDoesNotBlockOtherTypesOrSealing(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	mcpStarted, agentSent, legacySent := make(chan struct{}, 4), make(chan struct{}, 4), make(chan struct{}, 4)
+	action := newV2PushAction(t, reporter, func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPut {
+			switch req.URL.Path {
+			case testMCPPushPath:
+				mcpStarted <- struct{}{}
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			case testAgentPushPath:
+				agentSent <- struct{}{}
+			case testLegacyPushPath:
+				legacySent <- struct{}{}
+			}
+		}
+		return acceptedPushResponse(), nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		<-action.v2Done
+		<-action.legacyDone
+	}()
+	mcpCall := newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)
+	require.NoError(t, reporter.ReportStat(model.ServiceStat, mcpCall))
+	action.Run(ctx)
+	waitForPushSignal(t, mcpStarted)
+
+	require.NoError(t, reporter.ReportStat(model.ServiceStat, mcpCall))
+	require.NoError(t, reporter.ReportStat(model.ServiceStat,
+		newSuccessCall("agent-svc", model.InstanceTypeAgent, "", time.Millisecond)))
+	require.NoError(t, reporter.ReportStat(model.ServiceStat,
+		newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", time.Millisecond)))
+	waitForPushSignal(t, legacySent)
+	waitForPushSignal(t, agentSent)
+	require.Eventually(t, func() bool {
+		return action.v2.queueDepth(model.InstanceTypeMCP) == 2
+	}, time.Second, time.Millisecond)
+	assert.Empty(t, mcpStarted)
+}
+
+func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPush)
+	inFlight, canceled := make(chan struct{}, 3), make(chan struct{}, 3)
+	deletes := make(chan string, 3)
+	action := newV2PushAction(t, reporter, func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodDelete {
+			deletes <- req.URL.Path
+		} else {
+			inFlight <- struct{}{}
+		}
+		<-req.Context().Done()
+		if req.Method == http.MethodPut {
+			canceled <- struct{}{}
+		}
+		return nil, req.Context().Err()
+	})
+	for _, minute := range []time.Time{time.Now().Truncate(time.Minute), time.Now().Truncate(time.Minute).Add(-time.Minute)} {
+		result := newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond).SetCompletedAt(minute)
+		require.NoError(t, reporter.ReportStat(model.ServiceStat, result))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	action.Run(ctx)
+	waitForPushSignal(t, inFlight)
+	deadline := 200 * time.Millisecond
+	shutdown, stop := context.WithTimeout(context.Background(), deadline)
+	defer stop()
+	start := time.Now()
+	action.close(shutdown)
+	assert.Less(t, time.Since(start), deadline+500*time.Millisecond)
+	waitForPushSignal(t, canceled)
+	waitForPushSignal(t, inFlight)
+	waitForPushSignal(t, canceled)
+	require.Len(t, deletes, 1)
+	assert.Equal(t, testLegacyPushPath, <-deletes)
+	assert.Equal(t, 2, action.v2.queueDepth(model.InstanceTypeMCP))
+	waitForPushSignal(t, action.v2Done)
+	waitForPushSignal(t, action.legacyDone)
 }
 
 func TestConfigVerifyReportVersion(t *testing.T) {
 	require.NoError(t, (&Config{ReportVersion: 1}).Verify())
 	require.NoError(t, (&Config{ReportVersion: 2}).Verify())
 	require.Error(t, (&Config{ReportVersion: 3}).Verify())
+	require.Error(t, (&Config{Interval: -time.Second}).Verify())
+}
+
+func TestVerifyPushGatewayAddress(t *testing.T) {
+	for _, address := range []string{"", "localhost:9091", "[::1]:9091", "https://host/gateway/", "http://host/a%2Fb"} {
+		assert.NoError(t, (&Config{Type: _metricsPush, Address: address}).Verify(), address)
+	}
+	for _, address := range []string{"http://", "ftp://host", "http://host?mode=v2", "http://host/#a", "http://host/?"} {
+		assert.Error(t, (&Config{Type: _metricsPush, Address: address}).Verify(), address)
+	}
 }
