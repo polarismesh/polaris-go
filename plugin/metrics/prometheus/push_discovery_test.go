@@ -18,7 +18,6 @@ package prometheus
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -154,7 +153,6 @@ func TestLegacySplitCloseDeletesOnlyWrittenSDKGroup(t *testing.T) {
 			deleted = append(deleted, canonicalLegacyTestPath(r.URL.Path))
 			delete(put, canonicalLegacyTestPath(r.URL.Path))
 		}
-		w.Header().Set(v2HeaderAcceptedBatchID, r.Header.Get(v2HeaderBatchID))
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
@@ -187,32 +185,4 @@ func TestLegacySplitCloseDeletesOnlyWrittenSDKGroup(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, []string{testLegacyMCPPushPath}, deleted)
 	assert.Equal(t, map[string]bool{testMCPPushPath: true}, put)
-}
-
-func TestV2PushRetriesUntilMatchingDurableReceipt(t *testing.T) {
-	for _, status := range []int{http.StatusAccepted, http.StatusNotFound} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			reporter := newV2Reporter(t, _metricsPush)
-			manager := newV2PushManager(reporter, testSDKContextID)
-			manager.setAddress(testPushGateway)
-			require.NoError(t, reporter.ReportStat(model.ServiceStat, newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)))
-			var requests []v2PushRequest
-			manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
-				body, err := io.ReadAll(req.Body)
-				require.NoError(t, err)
-				requests = append(requests, v2PushRequest{path: req.URL.Path, headers: req.Header.Clone(), body: body})
-				if len(requests) == 1 {
-					return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody}, nil
-				}
-				return acceptedPushResponse(req), nil
-			})
-			manager.seal()
-			next := manager.sendDue(context.Background(), model.InstanceTypeMCP, time.Now())
-			require.False(t, next.IsZero())
-			require.Equal(t, 1, manager.queueDepth(model.InstanceTypeMCP))
-			assert.True(t, manager.sendDue(context.Background(), model.InstanceTypeMCP, next).IsZero())
-			require.Len(t, requests, 2)
-			assert.Equal(t, requests[0], requests[1])
-		})
-	}
 }

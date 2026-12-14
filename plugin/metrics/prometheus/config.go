@@ -56,7 +56,6 @@ type Config struct {
 	PushByInstanceType bool `yaml:"pushByInstanceType"`
 	// ReportVersion 指标口径版本，缺省 1。2 表示 v2 七项服务调用指标：
 	// 总耗时、4xx/5xx 和最小耗时，按窗口封存，不为空闲序列补 0。
-	// v2 Push 需要支持 /metrics/v2/job/ 路径和持久接收确认的网关。
 	ReportVersion int `yaml:"reportVersion"`
 }
 

@@ -182,7 +182,6 @@ func (r *v2PushReceiver) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		r.status[request.URL.Path] = statuses[1:]
 	}
 	r.mutex.Unlock()
-	writer.Header().Set(v2HeaderAcceptedBatchID, request.Header.Get(v2HeaderBatchID))
 	writer.WriteHeader(status)
 }
 
@@ -370,7 +369,7 @@ func TestV2PushKeepsRateLimitAndCircuitBreakerInLegacyGroup(t *testing.T) {
 		body, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
 		requests = append(requests, pushRequest{method: req.Method, path: req.URL.Path, body: body})
-		return acceptedPushResponse(req), nil
+		return acceptedPushResponse(), nil
 	})
 	breaker := &model.CircuitBreakGauge{
 		CalleeService: &model.ServiceKey{Namespace: "Production", Service: "order-svc"},
@@ -435,12 +434,8 @@ func (f pushRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func acceptedPushResponse(req *http.Request) *http.Response {
-	return &http.Response{
-		StatusCode: http.StatusAccepted,
-		Body:       http.NoBody,
-		Header:     http.Header{http.CanonicalHeaderKey(v2HeaderAcceptedBatchID): {req.Header.Get(v2HeaderBatchID)}},
-	}
+func acceptedPushResponse() *http.Response {
+	return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}
 }
 
 func TestV2ResponseLossKeepsBatchAndNewCalls(t *testing.T) {
@@ -461,7 +456,7 @@ func TestV2ResponseLossKeepsBatchAndNewCalls(t *testing.T) {
 			failedAt = time.Now()
 			return nil, io.ErrUnexpectedEOF
 		}
-		return acceptedPushResponse(req), nil
+		return acceptedPushResponse(), nil
 	})
 	manager.seal()
 	retryAt := manager.sendDue(context.Background(), model.InstanceTypeMCP, now)
@@ -482,8 +477,8 @@ func TestV2PushRequiresAnAcceptanceStatus(t *testing.T) {
 				newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)))
 			manager := newV2PushManager(reporter, testSDKContextID)
 			manager.setAddress(testPushGateway)
-			manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
-				response := acceptedPushResponse(req)
+			manager.client.Transport = pushRoundTripper(func(*http.Request) (*http.Response, error) {
+				response := acceptedPushResponse()
 				response.StatusCode = status
 				return response, nil
 			})
@@ -507,7 +502,7 @@ func TestV2FlushSealsGroupsDeferredByFullQueue(t *testing.T) {
 	received := make(map[string]string)
 	manager.client.Transport = pushRoundTripper(func(req *http.Request) (*http.Response, error) {
 		received[req.Header.Get(v2HeaderBatchID)] = req.Header.Get(v2HeaderCompletedMinute)
-		return acceptedPushResponse(req), nil
+		return acceptedPushResponse(), nil
 	})
 	start := time.Now().UTC().Truncate(time.Minute)
 	for i := 0; i <= v2PushQueueCapacity; i++ {
@@ -573,7 +568,7 @@ func TestSlowV2PushDoesNotBlockOtherTypesOrSealing(t *testing.T) {
 				legacySent <- struct{}{}
 			}
 		}
-		return acceptedPushResponse(req), nil
+		return acceptedPushResponse(), nil
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer func() {
@@ -607,7 +602,7 @@ func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
 		if req.Method == http.MethodDelete {
 			deletes <- req.URL.Path
 		} else if req.URL.Path == testLegacyPushPath {
-			return acceptedPushResponse(req), nil
+			return acceptedPushResponse(), nil
 		} else {
 			inFlight <- struct{}{}
 		}

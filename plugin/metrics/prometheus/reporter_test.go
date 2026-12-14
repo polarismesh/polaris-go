@@ -43,9 +43,9 @@ const (
 	testSDKContextID        = "sdk-1"
 	testPushGateway         = "http://pushgateway.test"
 	testLegacyPushPath      = "/metrics/job/polaris-client/instance/" + testSDKContextID
-	testMCPPushPath         = "/metrics/v2/job/polaris-client/callee_instance_type/mcp"
+	testMCPPushPath         = "/metrics/job/polaris-client/callee_instance_type/mcp"
 	testLegacyMCPPushPath   = testLegacyPushPath + "/callee_instance_type/mcp"
-	testAgentPushPath       = "/metrics/v2/job/polaris-client/callee_instance_type/agent"
+	testAgentPushPath       = "/metrics/job/polaris-client/callee_instance_type/agent"
 	testLegacyAgentPushPath = testLegacyPushPath + "/callee_instance_type/agent"
 )
 

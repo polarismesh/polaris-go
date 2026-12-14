@@ -39,13 +39,12 @@ const (
 	v2HeaderSDKContextID    = "X-Polaris-Metrics-SDK-Context-ID"
 	v2HeaderBatchID         = "X-Polaris-Metrics-Batch-ID"
 	v2HeaderCompletedMinute = "X-Polaris-Metrics-Completed-Minute"
-	v2HeaderAcceptedBatchID = "X-Polaris-Metrics-Accepted-Batch-ID"
 
 	v2PushQueueCapacity  = 64
 	v2PushInitialBackoff = time.Second
 	v2PushMaxBackoff     = 30 * time.Second
 	v2PushContentType    = "text/plain; version=0.0.4; charset=utf-8"
-	v2PushPathPrefix     = "/metrics/v2/job/" + _defaultJobName + "/" + statcommon.CalleeInstanceType + "/"
+	v2PushPathPrefix     = "/metrics/job/" + _defaultJobName + "/" + statcommon.CalleeInstanceType + "/"
 )
 
 var v2PushTypes = [...]model.InstanceType{model.InstanceTypeMCP, model.InstanceTypeAgent}
@@ -329,8 +328,7 @@ func (m *v2PushManager) attemptBatch(ctx context.Context, address string, batch 
 	if ctx.Err() != nil {
 		return time.Time{}
 	}
-	if target != nil && (err != nil || status >= http.StatusInternalServerError ||
-		status == http.StatusNotFound || status == http.StatusMethodNotAllowed) {
+	if target != nil && (err != nil || status >= http.StatusInternalServerError) {
 		m.discovery.invalidate(target)
 	}
 
@@ -391,10 +389,6 @@ func (m *v2PushManager) sendBatch(ctx context.Context, address string, batch *v2
 	}
 	defer func() { _ = response.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-	if (response.StatusCode == http.StatusOK || response.StatusCode == http.StatusAccepted) &&
-		response.Header.Get(v2HeaderAcceptedBatchID) != batch.id {
-		return response.StatusCode, fmt.Errorf("pushgateway did not confirm durable acceptance")
-	}
 	return response.StatusCode, nil
 }
 
@@ -432,8 +426,7 @@ func parsePushGatewayAddress(address string) (*url.URL, error) {
 }
 
 func isRetryableV2Status(status int) bool {
-	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed ||
-		status == http.StatusRequestTimeout || status == http.StatusTooEarly ||
+	return status == http.StatusRequestTimeout || status == http.StatusTooEarly ||
 		status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
