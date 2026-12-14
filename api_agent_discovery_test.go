@@ -76,6 +76,14 @@ type agentDiscoveryCallResult struct {
 
 func startAgentDiscoveryServer(t *testing.T, server apiservice.PolarisGRPCServer) string {
 	t.Helper()
+	address, _ := startStoppableAgentDiscoveryServer(t, server)
+	return address
+}
+
+func startStoppableAgentDiscoveryServer(
+	t *testing.T, server apiservice.PolarisGRPCServer,
+) (string, *grpc.Server) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	grpcServer := grpc.NewServer()
@@ -87,7 +95,7 @@ func startAgentDiscoveryServer(t *testing.T, server apiservice.PolarisGRPCServer
 		grpcServer.Stop()
 		_ = listener.Close()
 	})
-	return listener.Addr().String()
+	return listener.Addr().String(), grpcServer
 }
 
 func newAgentDiscoverySDKContext(t *testing.T, address string) sdkapi.SDKContext {
@@ -128,8 +136,7 @@ func newAgentCatalogService(namespace, name string, serviceMetadata map[string]s
 }
 
 func newAgentDiscoveryCallContext(token string) context.Context {
-	return metadata.NewOutgoingContext(
-		context.Background(), metadata.Pairs("x-polaris-token", token))
+	return model.WithAgentDiscoveryToken(context.Background(), token)
 }
 
 func TestAgentDiscoveryRootAPIQueriesTypedCatalog(t *testing.T) {
@@ -149,7 +156,7 @@ func TestAgentDiscoveryRootAPIQueriesTypedCatalog(t *testing.T) {
 	defer sdkContext.Destroy()
 
 	response, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
-		newAgentDiscoveryCallContext("call-token"),
+		metadata.AppendToOutgoingContext(newAgentDiscoveryCallContext("call-token"), "request-id", "caller"),
 		&model.DiscoverAgentServicesRequest{Namespace: "Production"})
 	require.NoError(t, err)
 	assert.Equal(t, "catalog-revision-1", response.CatalogRevision)
@@ -170,6 +177,78 @@ func TestAgentDiscoveryRootAPIQueriesTypedCatalog(t *testing.T) {
 	assert.Equal(t, []string{"call-token"}, request.headers.Get("x-polaris-token"))
 	require.Len(t, request.headers.Get("request-id"), 1)
 	assert.NotEmpty(t, request.headers.Get("request-id")[0])
+	assert.NotEqual(t, "caller", request.headers.Get("request-id")[0])
+}
+
+func TestAgentDiscoverySwitchesAfterTransportFailure(t *testing.T) {
+	received := make(chan string, 8)
+	start := func(name string) (string, *grpc.Server) {
+		return startStoppableAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
+			_ context.Context, req *apiservice.DiscoverRequest, _ metadata.MD,
+		) (*apiservice.DiscoverResponse, error) {
+			if req.GetType() != apiservice.DiscoverRequest_SERVICES {
+				return nil, status.Error(codes.Unimplemented, "fixture only serves Agent discovery")
+			}
+			received <- name
+			return newAgentCatalogResponse("Production", ""), nil
+		}})
+	}
+	firstAddr, first := start("first")
+	secondAddr, second := start("second")
+	cfg := config.NewDefaultConfiguration([]string{firstAddr, secondAddr})
+	cfg.GetGlobal().GetAPI().SetTimeout(500 * time.Millisecond)
+	sdkContext, err := sdkapi.InitContextByConfig(cfg)
+	require.NoError(t, err)
+	defer sdkContext.Destroy()
+	discovery := NewAgentDiscoveryAPIByContext(sdkContext)
+	request := &model.DiscoverAgentServicesRequest{Namespace: "Production"}
+	_, err = discovery.DiscoverAgentServices(context.Background(), request)
+	require.NoError(t, err)
+	active := <-received
+	spare := "first"
+	if active == "first" {
+		first.Stop()
+		spare = "second"
+	} else {
+		second.Stop()
+	}
+
+	var response *model.DiscoverAgentServicesResponse
+	for attempt := 0; attempt < 4; attempt++ {
+		response, err = discovery.DiscoverAgentServices(context.Background(), request)
+		if err == nil {
+			break
+		}
+	}
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	assert.Equal(t, spare, <-received)
+}
+
+func TestAgentDiscoveryKeepsConnectionOnServerUnavailable(t *testing.T) {
+	addresses := make(chan string, 2)
+	start := func(name string) string {
+		return startAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
+			_ context.Context, req *apiservice.DiscoverRequest, _ metadata.MD,
+		) (*apiservice.DiscoverResponse, error) {
+			if req.GetType() != apiservice.DiscoverRequest_SERVICES {
+				return nil, status.Error(codes.Unimplemented, "fixture only serves Agent discovery")
+			}
+			addresses <- name
+			return nil, status.Error(codes.Unavailable, "temporary server outage")
+		}})
+	}
+	cfg := config.NewDefaultConfiguration([]string{start("first"), start("second")})
+	sdkContext, err := sdkapi.InitContextByConfig(cfg)
+	require.NoError(t, err)
+	defer sdkContext.Destroy()
+	discovery := NewAgentDiscoveryAPIByContext(sdkContext)
+	request := &model.DiscoverAgentServicesRequest{Namespace: "Production"}
+	for attempt := 0; attempt < 2; attempt++ {
+		_, err = discovery.DiscoverAgentServices(context.Background(), request)
+		require.Equal(t, model.ErrCodeNetworkError, model.GetErrorCodeFromError(err))
+	}
+	assert.Equal(t, <-addresses, <-addresses)
 }
 
 func TestAgentDiscoveryIsolatesConcurrentCallCredentials(t *testing.T) {
@@ -295,6 +374,24 @@ func TestAgentDiscoveryClassifiesServerResponses(t *testing.T) {
 			expected: model.ErrCodeUnauthorized,
 		},
 		{
+			name: "grpc server deadline",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				return nil, status.Error(codes.DeadlineExceeded, "server deadline")
+			}},
+			expected: model.ErrCodeAPITimeoutError,
+		},
+		{
+			name: "grpc server cancels call",
+			server: &agentDiscoveryGRPCServer{handler: func(
+				context.Context, *apiservice.DiscoverRequest, metadata.MD,
+			) (*apiservice.DiscoverResponse, error) {
+				return nil, status.Error(codes.Canceled, "server canceled")
+			}},
+			expected: model.ErrCodeServerUserError,
+		},
+		{
 			name: "business access denied",
 			server: &agentDiscoveryGRPCServer{handler: func(
 				context.Context, *apiservice.DiscoverRequest, metadata.MD,
@@ -346,6 +443,10 @@ func TestAgentDiscoveryClassifiesServerResponses(t *testing.T) {
 				&model.DiscoverAgentServicesRequest{Namespace: "Production"})
 			require.Error(t, err)
 			assert.Equal(t, test.expected, model.GetErrorCodeFromError(err))
+			if test.name == "grpc server deadline" {
+				assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+				assert.NotErrorIs(t, err, context.DeadlineExceeded)
+			}
 			if test.name == "business access denied" {
 				sdkErr, ok := err.(model.SDKError)
 				require.True(t, ok)

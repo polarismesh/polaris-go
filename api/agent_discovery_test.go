@@ -59,6 +59,10 @@ func TestAgentDiscoveryAPIRejectsInvalidRequests(t *testing.T) {
 		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
 	requireSDKErrorCode(t, err, model.ErrCodeAPIInvalidArgument)
 
+	_, err = NewAgentDiscoveryAPIByContext((*agentDiscoveryAPITestContext)(nil)).DiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	requireSDKErrorCode(t, err, model.ErrCodeAPIInvalidArgument)
+
 	_, err = discovery.DiscoverAgentServices(nil, &model.DiscoverAgentServicesRequest{Namespace: "Production"})
 	requireSDKErrorCode(t, err, model.ErrCodeAPIInvalidArgument)
 

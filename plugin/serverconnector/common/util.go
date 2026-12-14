@@ -51,7 +51,6 @@ const (
 	reqIDPrefixUpdateConfigFile
 	reqIDPrefixPublishConfigFile
 	reqIDPrefixServiceContract
-	reqIDPrefixAgentDiscovery
 )
 
 const (
@@ -139,11 +138,6 @@ func NextPublishConfigFileReqID() string {
 // NextServiceContractReqID 生成 Service Contract 调用的请求Id。
 func NextServiceContractReqID() string {
 	return fmt.Sprintf("%d%d", reqIDPrefixServiceContract, uuid.New().ID())
-}
-
-// NextAgentDiscoveryReqID 生成 Agent 服务目录查询的请求Id。
-func NextAgentDiscoveryReqID() string {
-	return fmt.Sprintf("%d%d", reqIDPrefixAgentDiscovery, uuid.New().ID())
 }
 
 // GetConnErrorCode 获取连接错误码

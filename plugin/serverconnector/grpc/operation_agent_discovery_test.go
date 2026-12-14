@@ -100,39 +100,39 @@ func (s *agentDiscoveryTestStream) Recv() (*apiservice.DiscoverResponse, error) 
 	return s.response, s.recvErr
 }
 
-func TestAgentDiscoveryHeadersUsePerCallTokenAndNewRequestID(t *testing.T) {
+func TestAgentDiscoveryHeadersUsePerCallToken(t *testing.T) {
 	ctx := metadata.NewOutgoingContext(context.Background(), metadata.MD{
-		"X-Polaris-Token": []string{"call-token"},
-		"Request-Id":      []string{"caller-request-id"},
-		"X-Caller":        []string{"caller"},
+		"Request-Id": []string{"caller-request-id"},
+		"X-Caller":   []string{"caller"},
 	})
+	ctx = model.WithAgentDiscoveryToken(ctx, "call-token")
 
 	headers, err := agentDiscoveryHeaders(ctx, "configured-token")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"call-token"}, headers.Get(agentDiscoveryTokenHeader))
 	assert.Equal(t, []string{"caller"}, headers.Get("x-caller"))
-	require.Len(t, headers.Get(agentDiscoveryRequestIDHeader), 1)
-	assert.NotEmpty(t, headers.Get(agentDiscoveryRequestIDHeader)[0])
-	assert.NotEqual(t, "caller-request-id", headers.Get(agentDiscoveryRequestIDHeader)[0])
+	assert.Empty(t, headers.Get(agentDiscoveryRequestIDHeader))
 
 	configured, err := agentDiscoveryHeaders(context.Background(), "configured-token")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"configured-token"}, configured.Get(agentDiscoveryTokenHeader))
-	assert.NotEqual(t, headers.Get(agentDiscoveryRequestIDHeader)[0],
-		configured.Get(agentDiscoveryRequestIDHeader)[0])
 }
 
 func TestAgentDiscoveryHeadersRejectInvalidTokens(t *testing.T) {
 	tests := []metadata.MD{
+		{agentDiscoveryTokenHeader: []string{"one"}},
 		{agentDiscoveryTokenHeader: []string{"", "second"}},
 		{agentDiscoveryTokenHeader: []string{" "}},
 		{agentDiscoveryTokenHeader: []string{}},
+		{"X-Polaris-Token": []string{"first"}, agentDiscoveryTokenHeader: []string{"second"}},
 	}
 	for _, outgoing := range tests {
 		ctx := metadata.NewOutgoingContext(context.Background(), outgoing)
-		_, err := agentDiscoveryHeaders(ctx, "configured-token")
-		require.Error(t, err)
-		assert.Equal(t, model.ErrCodeAPIInvalidArgument, model.GetErrorCodeFromError(err))
+		for _, caller := range []context.Context{ctx, model.WithAgentDiscoveryToken(ctx, "explicit")} {
+			_, err := agentDiscoveryHeaders(caller, "configured-token")
+			require.Error(t, err)
+			assert.Equal(t, model.ErrCodeAPIInvalidArgument, model.GetErrorCodeFromError(err))
+		}
 	}
 	_, err := agentDiscoveryHeaders(context.Background(), " ")
 	require.Error(t, err)
@@ -145,12 +145,13 @@ func TestAgentDiscoveryValidatesHeadersBeforeBorrowingConnection(t *testing.T) {
 		RunContext:  plugincommon.NewRunContext(),
 		connManager: manager,
 	}
-	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
-		agentDiscoveryTokenHeader, "first", agentDiscoveryTokenHeader, "second"))
-
-	_, err := connector.DiscoverAgent(ctx, &apiservice.DiscoverRequest{})
-	require.Error(t, err)
-	assert.Equal(t, model.ErrCodeAPIInvalidArgument, model.GetErrorCodeFromError(err))
+	for _, token := range []string{"", " ", "fixture\nmetadata", "令牌", "a\x7f"} {
+		ctx := model.WithAgentDiscoveryToken(context.Background(), token)
+		_, err := connector.DiscoverAgent(ctx, &apiservice.DiscoverRequest{})
+		require.Error(t, err)
+		assert.Equal(t, model.ErrCodeAPIInvalidArgument, model.GetErrorCodeFromError(err))
+		assert.NotContains(t, err.Error(), "fixture")
+	}
 	assert.Equal(t, int32(0), atomic.LoadInt32(&manager.getCalls))
 }
 

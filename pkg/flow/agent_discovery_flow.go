@@ -17,12 +17,15 @@ package flow
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	apimodel "github.com/polarismesh/specification/source/go/api/v1/model"
 	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/polarismesh/polaris-go/internal/agentdiscovery"
+	"github.com/polarismesh/polaris-go/pkg/clock"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/model"
 )
@@ -30,7 +33,7 @@ import (
 // SyncDiscoverAgentServices 查询单个命名空间内的 AI Agent 服务目录。
 func (e *Engine) SyncDiscoverAgentServices(
 	ctx context.Context, req *model.DiscoverAgentServicesRequest,
-) (*model.DiscoverAgentServicesResponse, error) {
+) (result *model.DiscoverAgentServicesResponse, err error) {
 	if ctx == nil {
 		return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
 			"Agent discovery context can not be nil")
@@ -48,6 +51,11 @@ func (e *Engine) SyncDiscoverAgentServices(
 
 	requestCtx, cancel := context.WithTimeout(ctx, e.agentDiscoveryTimeout())
 	defer cancel()
+	requestCtx, requestID := agentdiscovery.WithRequestID(requestCtx)
+	start := clock.GetClock().Now()
+	var serverCode uint32
+	defer func() { e.logAgentDiscoveryResult(requestID, serverCode, result, err, start) }()
+
 	protoReq := &apiservice.DiscoverRequest{
 		Type: apiservice.DiscoverRequest_SERVICES,
 		Service: &apiservice.Service{
@@ -56,20 +64,56 @@ func (e *Engine) SyncDiscoverAgentServices(
 		},
 	}
 	resp, err := e.agentDiscoveryConnector.DiscoverAgent(requestCtx, protoReq)
+	serverCode = resp.GetCode().GetValue()
+	if ctxErr := requestCtx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
-	if err = requestCtx.Err(); err != nil {
-		return nil, err
+	result, err = newAgentDiscoveryResponse(req.Namespace, resp)
+	if ctxErr := requestCtx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
-	result, err := newAgentDiscoveryResponse(req.Namespace, resp)
+	return result, err
+}
+
+func (e *Engine) logAgentDiscoveryResult(
+	requestID string, serverCode uint32, result *model.DiscoverAgentServicesResponse, err error, start time.Time,
+) {
+	if e.logCtx == nil {
+		return
+	}
+	code := model.ErrCodeSuccess
+	outcome := "success"
 	if err != nil {
-		return nil, err
+		outcome = "error"
+		var sdkErr model.SDKError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			code = model.ErrCodeAPITimeoutError
+			outcome = "deadline_exceeded"
+		case errors.Is(err, context.Canceled):
+			code = model.ErrCodeUnknown
+			outcome = "canceled"
+		case errors.As(err, &sdkErr):
+			code = sdkErr.ErrorCode()
+		default:
+			code = model.ErrCodeUnknown
+		}
 	}
-	if err = requestCtx.Err(); err != nil {
-		return nil, err
+	count := 0
+	if result != nil {
+		count = len(result.Services)
 	}
-	return result, nil
+	logger := e.logCtx.GetBaseLogger()
+	logResult := logger.Infof
+	if code == model.ErrCodeInvalidResponse || code == model.ErrCodeAgentDiscoveryUnsupported {
+		logResult = logger.Warnf
+	}
+	logResult(
+		"[AgentDiscovery] stage=complete request_id=%s outcome=%s result_code=%d server_code=%d services=%d elapsed=%s",
+		requestID, outcome, code, serverCode, count, clock.GetClock().Now().Sub(start))
 }
 
 func (e *Engine) agentDiscoveryTimeout() time.Duration {

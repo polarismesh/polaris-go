@@ -37,6 +37,7 @@ type fakeAgentDiscoveryConnector struct {
 	response *apiservice.DiscoverResponse
 	err      error
 	delay    time.Duration
+	onCall   func()
 }
 
 func (f *fakeAgentDiscoveryConnector) DiscoverAgent(
@@ -44,6 +45,9 @@ func (f *fakeAgentDiscoveryConnector) DiscoverAgent(
 ) (*apiservice.DiscoverResponse, error) {
 	f.ctx = ctx
 	f.request = req
+	if f.onCall != nil {
+		f.onCall()
+	}
 	if f.delay > 0 {
 		select {
 		case <-ctx.Done():
@@ -341,6 +345,19 @@ func TestAgentDiscoveryUsesShortestRequestBudget(t *testing.T) {
 			ctx, &model.DiscoverAgentServicesRequest{Namespace: "Production"})
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Nil(t, connector.request)
+	})
+
+	t.Run("caller canceled during connector error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		connector := &fakeAgentDiscoveryConnector{
+			onCall: cancel,
+			err:    model.NewSDKError(model.ErrCodeNetworkError, nil, "connector failed"),
+		}
+		engine := newAgentDiscoveryTestEngine(connector)
+		_, err := engine.SyncDiscoverAgentServices(
+			ctx, &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 

@@ -15,7 +15,28 @@
 
 package model
 
-import "strings"
+import (
+	"context"
+	"strings"
+)
+
+type agentDiscoveryTokenKey struct{}
+
+// WithAgentDiscoveryToken 为本次 Agent 目录查询设置调用方凭证。
+// token 来自可信调用入口。不要同时在 outgoing metadata 中设置 x-polaris-token。
+// 未设置调用方凭证时，连接器使用其配置的 token。
+func WithAgentDiscoveryToken(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, agentDiscoveryTokenKey{}, token)
+}
+
+// AgentDiscoveryTokenFromContext 获取为本次 Agent 目录查询设置的调用方凭证。
+func AgentDiscoveryTokenFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	token, ok := ctx.Value(agentDiscoveryTokenKey{}).(string)
+	return token, ok
+}
 
 // DiscoverAgentServicesRequest 是查询单个命名空间内 AI Agent 服务目录的请求。
 type DiscoverAgentServicesRequest struct {

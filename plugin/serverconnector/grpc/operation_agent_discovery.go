@@ -19,15 +19,16 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
 	"time"
 
 	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/polarismesh/polaris-go/internal/agentdiscovery"
 	"github.com/polarismesh/polaris-go/pkg/clock"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/log"
@@ -43,6 +44,13 @@ const (
 	// 避免全局调大接收窗口后由目录响应放大单次内存占用。
 	agentDiscoveryMaxRecvMsgSize = DefaultMaxCallRecvMsgSize
 )
+
+type agentDiscoveryTimeoutError struct {
+	model.SDKError
+	cause error
+}
+
+func (e agentDiscoveryTimeoutError) Unwrap() error { return e.cause }
 
 type agentDiscoveryStream interface {
 	Send(*apiservice.DiscoverRequest) error
@@ -72,12 +80,17 @@ func (g *Connector) DiscoverAgent(
 	}
 
 	start := clock.GetClock().Now()
-	headers, err := agentDiscoveryHeaders(ctx, g.token)
-	if err != nil {
-		g.logAgentDiscoveryError("headers", "", err, start)
+	reqID := agentdiscovery.RequestID(ctx)
+	if err := agentDiscoveryContextError(ctx, g.agentDiscoveryDone()); err != nil {
+		g.logAgentDiscoveryError("ready", reqID, err, start)
 		return nil, err
 	}
-	reqID := headers.Get(agentDiscoveryRequestIDHeader)[0]
+	headers, err := agentDiscoveryHeaders(ctx, g.token)
+	if err != nil {
+		g.logAgentDiscoveryError("headers", reqID, err, start)
+		return nil, err
+	}
+	headers.Set(agentDiscoveryRequestIDHeader, reqID)
 	if err = g.waitAgentDiscoveryReady(ctx); err != nil {
 		g.logAgentDiscoveryError("ready", reqID, err, start)
 		return nil, err
@@ -128,47 +141,39 @@ func (g *Connector) DiscoverAgent(
 
 	g.connManager.ReportSuccess(conn.ConnID, int32(model.ErrCodeSuccess),
 		clock.GetClock().Now().Sub(start))
-	if logger := g.agentDiscoveryLogger(); logger != nil {
-		logger.Infof(
-			"[AgentDiscovery] stage=%s request_id=%s result_code=%d services=%d elapsed=%s",
-			stage, reqID, resp.GetCode().GetValue(), len(resp.GetServices()),
-			clock.GetClock().Now().Sub(start))
-	}
 	return resp, nil
 }
 
 func agentDiscoveryHeaders(ctx context.Context, configuredToken string) (metadata.MD, error) {
-	outgoing, _ := metadata.FromOutgoingContext(ctx)
-	headers := metadata.MD{}
-	tokenValues := make([]string, 0, 1)
-	tokenHeaderFound := false
-	for key, values := range outgoing {
-		normalizedKey := strings.ToLower(key)
-		switch normalizedKey {
-		case agentDiscoveryTokenHeader:
-			tokenHeaderFound = true
-			tokenValues = append(tokenValues, values...)
-		case agentDiscoveryRequestIDHeader:
-		default:
-			headers[normalizedKey] = append([]string(nil), values...)
-		}
+	headers, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		headers = metadata.MD{}
 	}
-
-	token := configuredToken
-	if tokenHeaderFound {
-		if len(tokenValues) != 1 || strings.TrimSpace(tokenValues[0]) == "" {
-			return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
-				"Agent discovery requires exactly one non-empty %s header", agentDiscoveryTokenHeader)
-		}
-		token = tokenValues[0]
-	} else if token != "" && strings.TrimSpace(token) == "" {
+	// grpc-go normalizes raw MD before returning it and can discard
+	// differently cased duplicates. Accept credentials only via the typed entry.
+	if _, found := headers[agentDiscoveryTokenHeader]; found {
 		return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
-			"Agent discovery configured token must not be blank")
+			"set Agent discovery credentials with model.WithAgentDiscoveryToken")
+	}
+	headers.Delete(agentDiscoveryRequestIDHeader)
+
+	token, perCall := model.AgentDiscoveryTokenFromContext(ctx)
+	if !perCall {
+		token = configuredToken
+	}
+	if perCall && token == "" {
+		return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
+			"Agent discovery caller token must not be empty")
 	}
 	if token != "" {
+		for i := 0; i < len(token); i++ {
+			if token[i] <= ' ' || token[i] >= 0x7f {
+				return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
+					"Agent discovery token must contain only visible ASCII characters")
+			}
+		}
 		headers.Set(agentDiscoveryTokenHeader, token)
 	}
-	headers.Set(agentDiscoveryRequestIDHeader, connector.NextAgentDiscoveryReqID())
 	return headers, nil
 }
 
@@ -339,7 +344,15 @@ func agentDiscoveryStreamSDKError(err error) model.SDKError {
 	case codes.InvalidArgument, codes.OutOfRange, codes.FailedPrecondition:
 		return model.NewSDKError(model.ErrCodeAPIInvalidArgument, err,
 			"Agent discovery request was rejected")
-	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+	case codes.DeadlineExceeded:
+		return agentDiscoveryTimeoutError{
+			SDKError: model.NewSDKError(model.ErrCodeAPITimeoutError, nil, "Agent discovery server timed out"),
+			cause:    err,
+		}
+	case codes.Canceled:
+		return model.NewSDKError(model.ErrCodeServerUserError, err,
+			"Agent discovery was canceled by the server")
+	case codes.Unavailable:
 		return model.NewSDKError(model.ErrCodeNetworkError, err,
 			"Agent discovery stream was interrupted")
 	default:
@@ -361,6 +374,15 @@ func (g *Connector) reportAgentDiscoveryStreamResult(
 		return
 	}
 	if _, ok := status.FromError(streamErr); !ok || status.Code(streamErr) == codes.Unavailable {
+		if grpcConn, ok := conn.Conn.(*grpc.ClientConn); ok && grpcConn != nil {
+			switch grpcConn.GetState() {
+			case connectivity.Idle, connectivity.Connecting, connectivity.TransientFailure, connectivity.Shutdown:
+				// Polaris dials a single address in blocking mode. A non-ready
+				// connection following a failed stream allows the pool to switch.
+				g.connManager.ReportConnectionDown(conn.ConnID)
+				return
+			}
+		}
 		g.connManager.ReportFail(conn.ConnID, int32(sdkErr.ErrorCode()), elapsed)
 		return
 	}
@@ -429,9 +451,9 @@ func (g *Connector) logAgentDiscoveryError(stage, reqID string, err error, start
 	if logger == nil {
 		return
 	}
-	message := "[AgentDiscovery] stage=%s request_id=%s result_code=%d elapsed=%s error=%v"
+	message := "[AgentDiscovery] stage=%s request_id=%s result_code=%d elapsed=%s"
 	code := model.GetErrorCodeFromError(err)
-	args := []interface{}{stage, reqID, code, clock.GetClock().Now().Sub(start), err}
+	args := []interface{}{stage, reqID, code, clock.GetClock().Now().Sub(start)}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		logger.Infof(message, args...)
 		return
@@ -441,7 +463,9 @@ func (g *Connector) logAgentDiscoveryError(stage, reqID string, err error, start
 		model.ErrCodeUnauthorized,
 		model.ErrCodeAgentDiscoveryUnsupported,
 		model.ErrCodeInvalidStateError,
-		model.ErrCodeRequestLimit:
+		model.ErrCodeRequestLimit,
+		model.ErrCodeAPITimeoutError,
+		model.ErrCodeNetworkError:
 		logger.Warnf(message, args...)
 	default:
 		logger.Errorf(message, args...)

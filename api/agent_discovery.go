@@ -18,12 +18,15 @@ package api
 import (
 	"context"
 
+	"github.com/modern-go/reflect2"
+
 	"github.com/polarismesh/polaris-go/pkg/model"
 )
 
 // AgentDiscoveryAPI 提供 AI Agent 服务目录查询能力。
 type AgentDiscoveryAPI interface {
 	// DiscoverAgentServices 查询单个命名空间内的 AI Agent 服务目录。
+	// 使用 model.WithAgentDiscoveryToken 设置可选的调用方凭证。
 	DiscoverAgentServices(
 		ctx context.Context, req *model.DiscoverAgentServicesRequest,
 	) (*model.DiscoverAgentServicesResponse, error)
@@ -57,7 +60,7 @@ func (a *agentDiscoveryAPI) SDKContext() SDKContext {
 func (a *agentDiscoveryAPI) DiscoverAgentServices(
 	ctx context.Context, req *model.DiscoverAgentServicesRequest,
 ) (*model.DiscoverAgentServicesResponse, error) {
-	if a == nil || a.context == nil {
+	if a == nil || reflect2.IsNil(a.context) {
 		return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
 			"AgentDiscoveryAPI can not be nil")
 	}
@@ -76,7 +79,7 @@ func (a *agentDiscoveryAPI) DiscoverAgentServices(
 		return nil, err
 	}
 	engine, ok := a.context.GetEngine().(agentDiscoveryEngine)
-	if !ok {
+	if !ok || reflect2.IsNil(engine) {
 		return nil, model.NewSDKError(model.ErrCodeAgentDiscoveryUnsupported, nil,
 			"SDK engine does not support Agent discovery")
 	}

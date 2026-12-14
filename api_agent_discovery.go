@@ -25,6 +25,7 @@ import (
 // AgentDiscoveryAPI 提供 AI Agent 服务目录查询能力。
 type AgentDiscoveryAPI interface {
 	// DiscoverAgentServices 查询单个命名空间内的 AI Agent 服务目录。
+	// 使用 model.WithAgentDiscoveryToken 设置可选的调用方凭证。
 	DiscoverAgentServices(
 		ctx context.Context, req *model.DiscoverAgentServicesRequest,
 	) (*model.DiscoverAgentServicesResponse, error)
