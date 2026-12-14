@@ -37,6 +37,7 @@ var (
 		model.EventLossless:        apiservice.DiscoverRequest_LOSSLESS,
 		model.EventBlockAllowRule:  apiservice.DiscoverRequest_BLOCK_ALLOW_RULE,
 		model.EventLane:            apiservice.DiscoverRequest_LANE,
+		model.EventAgentServices:   apiservice.DiscoverRequest_SERVICES,
 	}
 
 	protoRespTypeToEventType = map[apiservice.DiscoverResponse_DiscoverResponseType]model.EventType{
@@ -135,6 +136,10 @@ func ValidateMessage(eventKey *model.ServiceEventKey, message interface{}) error
 		discoverErr := &DiscoverError{
 			Code:    int32(model.ErrCodeInvalidServerResponse),
 			Message: "",
+		}
+		// Agent 目录复用 SERVICES 协议类型，缓存事件使用独立类型。
+		if eventKey.Type == model.EventAgentServices && eventType == model.EventServices {
+			eventType = model.EventAgentServices
 		}
 		if svc.GetNamespace().GetValue() != eventKey.Namespace {
 			discoverErr.Message = fmt.Sprintf("namespace not match, expect %s, found %s",

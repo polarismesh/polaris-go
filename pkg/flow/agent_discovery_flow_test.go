@@ -29,6 +29,7 @@ import (
 
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/model"
+	"github.com/polarismesh/polaris-go/pkg/plugin/localregistry"
 )
 
 type fakeAgentDiscoveryConnector struct {
@@ -38,6 +39,25 @@ type fakeAgentDiscoveryConnector struct {
 	err      error
 	delay    time.Duration
 	onCall   func()
+}
+
+type fakeAgentDiscoveryCache struct {
+	localregistry.LocalRegistry
+	namespace string
+	scope     string
+	response  *apiservice.DiscoverResponse
+	calls     int
+	err       error
+}
+
+func (f *fakeAgentDiscoveryCache) UpdateAgentServices(
+	namespace, scope string, response *apiservice.DiscoverResponse,
+) error {
+	f.calls++
+	f.namespace = namespace
+	f.scope = scope
+	f.response = response
+	return f.err
 }
 
 func (f *fakeAgentDiscoveryConnector) DiscoverAgent(
@@ -108,6 +128,63 @@ func TestAgentDiscoveryBuildsTypedServicesRequest(t *testing.T) {
 	assert.Nil(t, connector.request.GetService().GetRevision())
 	assert.Empty(t, response.Services)
 	assert.NotNil(t, response.Services)
+}
+
+func TestAgentDiscoveryCachesValidatedCatalog(t *testing.T) {
+	connector := &fakeAgentDiscoveryConnector{response: newAgentDiscoveryTestResponse(
+		newAgentDiscoveryTestService("Production", "billing-refunds", map[string]string{"owner": "agent-team"}),
+		newAgentDiscoveryTestService("External", "exported-agent", nil),
+	)}
+	cache := &fakeAgentDiscoveryCache{}
+	engine := newAgentDiscoveryTestEngine(connector)
+	engine.registry = cache
+
+	response, err := engine.SyncDiscoverAgentServices(
+		model.WithAgentDiscoveryToken(context.Background(), "call-token"),
+		&model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	require.Len(t, response.Services, 1)
+	require.Equal(t, 1, cache.calls)
+	assert.Equal(t, "Production", cache.namespace)
+	assert.NotEmpty(t, cache.scope)
+	require.NotNil(t, cache.response)
+	require.Len(t, cache.response.GetServices(), 1)
+	assert.Equal(t, "Production", cache.response.GetServices()[0].GetNamespace().GetValue())
+	assert.Equal(t, "billing-refunds", cache.response.GetServices()[0].GetName().GetValue())
+	assert.Equal(t, apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+		cache.response.GetServices()[0].GetServiceType())
+	assert.Equal(t, "agent-team", cache.response.GetServices()[0].GetMetadata()["owner"])
+}
+
+func TestAgentDiscoverySkipsCacheForInvalidCatalog(t *testing.T) {
+	response := newAgentDiscoveryTestResponse(&apiservice.Service{
+		Namespace:   wrapperspb.String("Production"),
+		Name:        wrapperspb.String("billing-refunds"),
+		ServiceType: apiservice.ServiceType_SERVICE_TYPE_MCP_SERVER,
+	})
+	cache := &fakeAgentDiscoveryCache{}
+	engine := newAgentDiscoveryTestEngine(&fakeAgentDiscoveryConnector{response: response})
+	engine.registry = cache
+
+	_, err := engine.SyncDiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.Error(t, err)
+	assert.Equal(t, model.ErrCodeAgentDiscoveryUnsupported, model.GetErrorCodeFromError(err))
+	assert.Zero(t, cache.calls)
+}
+
+func TestAgentDiscoveryCacheFailureDoesNotFailQuery(t *testing.T) {
+	cache := &fakeAgentDiscoveryCache{err: errors.New("cache failed")}
+	engine := newAgentDiscoveryTestEngine(
+		&fakeAgentDiscoveryConnector{response: newAgentDiscoveryTestResponse()})
+	engine.registry = cache
+
+	response, err := engine.SyncDiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	assert.Equal(t, 1, cache.calls)
+	assert.Equal(t, "connector", cache.scope)
 }
 
 func TestAgentDiscoveryFiltersDeduplicatesAndCopiesServices(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/golang/protobuf/proto"
+	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 
 	"github.com/polarismesh/polaris-go/pkg/model"
 	"github.com/polarismesh/polaris-go/pkg/plugin"
@@ -107,6 +108,19 @@ type LocalRegistry interface {
 	plugin.Plugin
 	InstancesRegistry
 	RuleRegistry
+}
+
+// AgentDiscoveryCache 是 LocalRegistry 的可选 Agent 目录缓存能力。
+// 自定义 LocalRegistry 插件无需实现该接口，AgentDiscoveryAPI 会继续直接返回服务端结果。
+type AgentDiscoveryCache interface {
+	// UpdateAgentServices 将已校验的 Agent 目录响应写入本地缓存。
+	UpdateAgentServices(namespace, scope string, response *apiservice.DiscoverResponse) error
+}
+
+// AgentDiscoveryCacheProvider 由 LocalRegistry 代理实现，用于查询真实插件的可选缓存能力。
+type AgentDiscoveryCacheProvider interface {
+	// GetAgentDiscoveryCache 返回真实插件的 Agent 目录缓存能力。
+	GetAgentDiscoveryCache() (AgentDiscoveryCache, bool)
 }
 
 // RuleFilter 配置获取的过滤器

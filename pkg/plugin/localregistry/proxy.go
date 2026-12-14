@@ -36,6 +36,12 @@ func (p *Proxy) SetRealPlugin(plug plugin.Plugin, engine sdk.Engine) {
 	p.engine = engine
 }
 
+// GetAgentDiscoveryCache 返回真实插件的 Agent 目录缓存能力。
+func (p *Proxy) GetAgentDiscoveryCache() (AgentDiscoveryCache, bool) {
+	cache, ok := p.LocalRegistry.(AgentDiscoveryCache)
+	return cache, ok
+}
+
 // LoadInstances proxy LocalRegistry LoadInstances
 func (p *Proxy) LoadInstances(svcKey *model.ServiceKey) (*common.Notifier, error) {
 	result, err := p.LocalRegistry.LoadInstances(svcKey)

@@ -54,6 +54,8 @@ var (
 	svcEventPool = &sync.Pool{}
 )
 
+var _ localregistry.AgentDiscoveryCache = (*LocalCache)(nil)
+
 // LocalCache 基于内存的本地缓存策略
 type LocalCache struct {
 	*plugin.PluginBase
@@ -177,6 +179,8 @@ func (g *LocalCache) Init(ctx *plugin.InitContext) error {
 	g.eventToCacheHandlers[model.EventLane] = g.newLaneCacheHandler()
 	// 批量服务
 	g.eventToCacheHandlers[model.EventServices] = g.newServicesHandler()
+	// AI Agent 服务目录
+	g.eventToCacheHandlers[model.EventAgentServices] = g.newAgentServicesHandler()
 	g.cacheFromPersistAvailableInterval = ctx.Config.GetConsumer().GetLocalCache().GetPersistAvailableInterval()
 	g.cachePersistHandler, err = lrplug.NewCachePersistHandler(
 		g.persistEnable,
@@ -757,6 +761,28 @@ func (g *LocalCache) newServicesHandler() CacheHandlers {
 	}
 }
 
+// 创建 AI Agent 服务目录缓存回调
+func (g *LocalCache) newAgentServicesHandler() CacheHandlers {
+	return CacheHandlers{
+		CompareMessage:      g.compareResource,
+		MessageToCacheValue: g.messageToAgentServices,
+		OnEventDeleted:      g.deleteAgentServices,
+	}
+}
+
+// 删除 AI Agent 服务目录缓存，不涉及连接器监听注册。
+func (g *LocalCache) deleteAgentServices(svcKey *model.ServiceEventKey, _ interface{}) {
+	g.serviceMap.Delete(*svcKey)
+	if !g.persistEnable {
+		return
+	}
+	cacheFile := lrplug.ServiceEventKeyToFileName(*svcKey)
+	g.persistTasks.Store(cacheFile, &persistTask{
+		op:       deleteCache,
+		protoMsg: nil,
+	})
+}
+
 // 删除服务信息，包括从注销监听和删除本地缓存信息
 func (g *LocalCache) deleteRule(svcKey *model.ServiceEventKey, oldValue interface{}) {
 	g.logCtx.GetBaseLogger().Infof("%s, deregister %s", g.GetSDKContextID(), svcKey)
@@ -829,6 +855,20 @@ func (g *LocalCache) messageToServices(cachedValue interface{}, value proto.Mess
 	return mc
 }
 
+// messageToAgentServices 将已校验的 Agent 目录响应转换为独立缓存值。
+func (g *LocalCache) messageToAgentServices(
+	_ interface{}, value proto.Message, _ local.ServiceLocalValue, cacheLoaded bool,
+) model.RegistryValue {
+	respInProto := value.(*apiservice.DiscoverResponse)
+	cacheValue := pb.NewAgentServicesProto(respInProto, g.logCtx.GetBaseLogger())
+	if cacheLoaded {
+		atomic.StoreInt32(&cacheValue.CacheLoaded, 1)
+	}
+	g.logCtx.GetBaseLogger().Debugf(
+		"messageToAgentServices: services=%v, revision=%s", respInProto.Services, cacheValue.GetRevision())
+	return cacheValue
+}
+
 // LoadServiceRouteRule 非阻塞发起配置加载
 func (g *LocalCache) LoadServiceRouteRule(key *model.ServiceKey) (*common.Notifier, error) {
 	return g.LoadServiceRule(&model.ServiceEventKey{
@@ -869,6 +909,37 @@ func (g *LocalCache) LoadServices(key *model.ServiceKey) (*common.Notifier, erro
 		},
 		Type: model.EventServices,
 	})
+}
+
+// UpdateAgentServices 将已校验的 Agent 目录响应写入 eventToCacheHandlers。
+// scope 用于隔离按调用方凭证获取的目录结果，连接器级凭证使用 connector scope。
+func (g *LocalCache) UpdateAgentServices(
+	namespace, scope string, response *apiservice.DiscoverResponse,
+) error {
+	if g == nil || g.IsDestroyed() {
+		return model.NewSDKError(model.ErrCodeInvalidStateError, nil,
+			"Agent discovery cache has been destroyed")
+	}
+	if response == nil {
+		return model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
+			"Agent discovery cache response can not be nil")
+	}
+	handler, ok := g.eventToCacheHandlers[model.EventAgentServices]
+	if !ok {
+		return model.NewSDKError(model.ErrCodeAgentDiscoveryUnsupported, nil,
+			"LocalCache does not support Agent discovery caching")
+	}
+	key := model.ServiceEventKey{
+		ServiceKey: model.ServiceKey{Namespace: namespace, Service: scope},
+		Type:       model.EventAgentServices,
+	}
+	candidate := NewCacheObject(handler, g, &key)
+	actual, _ := g.serviceMap.LoadOrStore(key, candidate)
+	actual.(*CacheObject).OnServiceUpdate(&serverconnector.ServiceEvent{
+		ServiceEventKey: key,
+		Value:           response,
+	})
+	return nil
 }
 
 // LoadServiceNearByRouteRule 非阻塞发起配置加载

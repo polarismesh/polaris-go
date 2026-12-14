@@ -28,6 +28,7 @@ import (
 	"github.com/polarismesh/polaris-go/pkg/clock"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/model"
+	"github.com/polarismesh/polaris-go/pkg/plugin/localregistry"
 )
 
 // SyncDiscoverAgentServices 查询单个命名空间内的 AI Agent 服务目录。
@@ -38,15 +39,15 @@ func (e *Engine) SyncDiscoverAgentServices(
 		return nil, model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
 			"Agent discovery context can not be nil")
 	}
-	if err := req.Validate(); err != nil {
-		return nil, err
+	if validateErr := req.Validate(); validateErr != nil {
+		return nil, validateErr
 	}
 	if e.agentDiscoveryConnector == nil {
 		return nil, model.NewSDKError(model.ErrCodeAgentDiscoveryUnsupported, nil,
 			"server connector does not support Agent discovery")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 
 	requestCtx, cancel := context.WithTimeout(ctx, e.agentDiscoveryTimeout())
@@ -75,7 +76,67 @@ func (e *Engine) SyncDiscoverAgentServices(
 	if ctxErr := requestCtx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
+	if err == nil {
+		e.cacheAgentDiscoveryResponse(requestCtx, req.Namespace, result)
+	}
 	return result, err
+}
+
+func (e *Engine) cacheAgentDiscoveryResponse(
+	ctx context.Context, namespace string, result *model.DiscoverAgentServicesResponse,
+) {
+	if e.registry == nil || result == nil {
+		return
+	}
+	cache, ok := e.registry.(localregistry.AgentDiscoveryCache)
+	if !ok {
+		provider, providerOK := e.registry.(localregistry.AgentDiscoveryCacheProvider)
+		if !providerOK {
+			return
+		}
+		cache, ok = provider.GetAgentDiscoveryCache()
+		if !ok {
+			return
+		}
+	}
+	scope := agentdiscovery.CacheScope(ctx)
+	if err := cache.UpdateAgentServices(
+		namespace, scope, newAgentDiscoveryCacheResponse(namespace, scope, result),
+	); err != nil && e.logCtx != nil {
+		e.logCtx.GetBaseLogger().Warnf(
+			"[AgentDiscovery] stage=cache namespace=%s result_code=%d", namespace,
+			model.GetErrorCodeFromError(err))
+	}
+}
+
+func newAgentDiscoveryCacheResponse(
+	namespace, scope string, result *model.DiscoverAgentServicesResponse,
+) *apiservice.DiscoverResponse {
+	response := &apiservice.DiscoverResponse{
+		Code: wrapperspb.UInt32(uint32(apimodel.Code_ExecuteSuccess)),
+		Info: wrapperspb.String("execute success"),
+		Type: apiservice.DiscoverResponse_SERVICES,
+		Service: &apiservice.Service{
+			Namespace:   wrapperspb.String(namespace),
+			Name:        wrapperspb.String(scope),
+			ServiceType: apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+			Revision:    wrapperspb.String(result.CatalogRevision),
+		},
+		Services: make([]*apiservice.Service, 0, len(result.Services)),
+	}
+	for _, service := range result.Services {
+		metadata := make(map[string]string, len(service.Metadata))
+		for key, value := range service.Metadata {
+			metadata[key] = value
+		}
+		response.Services = append(response.Services, &apiservice.Service{
+			Namespace:   wrapperspb.String(service.Namespace),
+			Name:        wrapperspb.String(service.Name),
+			ServiceType: apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+			Metadata:    metadata,
+		})
+	}
+	return response
 }
 
 func (e *Engine) logAgentDiscoveryResult(

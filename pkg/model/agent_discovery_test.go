@@ -42,3 +42,9 @@ func TestAgentDiscoveryUnsupportedErrorCodeRegistration(t *testing.T) {
 	assert.Equal(t, "ErrCodeAgentDiscoveryUnsupported", ErrCodeToString(ErrCodeAgentDiscoveryUnsupported))
 	assert.Equal(t, PolarisError, GetErrCodeType(ErrCodeAgentDiscoveryUnsupported))
 }
+
+func TestAgentServicesEventTypeRoundTrip(t *testing.T) {
+	assert.Equal(t, "agent_services", EventAgentServices.String())
+	assert.Equal(t, EventAgentServices, ToEventType("agent_services"))
+	assert.Equal(t, EventUnknown, ToEventType("unknown-agent-services"))
+}

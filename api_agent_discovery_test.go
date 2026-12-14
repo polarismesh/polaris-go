@@ -16,13 +16,17 @@
 package polaris
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang/protobuf/jsonpb"
 	apimodel "github.com/polarismesh/specification/source/go/api/v1/model"
 	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 	"github.com/stretchr/testify/assert"
@@ -34,8 +38,10 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	sdkapi "github.com/polarismesh/polaris-go/api"
+	"github.com/polarismesh/polaris-go/internal/agentdiscovery"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/model"
+	lrplug "github.com/polarismesh/polaris-go/plugin/localregistry/common"
 )
 
 type agentDiscoveryHandler func(
@@ -322,6 +328,73 @@ func TestAgentDiscoveryAllowsEmptyCatalog(t *testing.T) {
 	assert.Empty(t, response.CatalogRevision)
 	assert.NotNil(t, response.Services)
 	assert.Empty(t, response.Services)
+}
+
+func TestAgentDiscoveryPersistsValidatedCatalog(t *testing.T) {
+	server := &agentDiscoveryGRPCServer{handler: func(
+		context.Context, *apiservice.DiscoverRequest, metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		return newAgentCatalogResponse("Production", "catalog-revision-1",
+			newAgentCatalogService("Production", "billing-refunds", map[string]string{
+				"owner": "agent-team",
+			}),
+			newAgentCatalogService("External", "exported-agent", nil),
+		), nil
+	}}
+	persistDir := t.TempDir()
+	cfg := config.NewDefaultConfiguration([]string{startAgentDiscoveryServer(t, server)})
+	cfg.GetGlobal().GetAPI().SetTimeout(2 * time.Second)
+	cfg.GetConsumer().GetLocalCache().SetPersistDir(persistDir)
+	sdkContext, err := sdkapi.InitContextByConfig(cfg)
+	require.NoError(t, err)
+	defer sdkContext.Destroy()
+
+	ctx := newAgentDiscoveryCallContext("call-token")
+	response, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		ctx, &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	require.Len(t, response.Services, 1)
+
+	cacheFile := filepath.Join(persistDir, lrplug.ServiceEventKeyToFileName(model.ServiceEventKey{
+		ServiceKey: model.ServiceKey{
+			Namespace: "Production",
+			Service:   agentdiscovery.CacheScope(ctx),
+		},
+		Type: model.EventAgentServices,
+	}))
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(cacheFile)
+		return statErr == nil
+	}, 5*time.Second, 50*time.Millisecond)
+
+	raw, err := os.ReadFile(cacheFile)
+	require.NoError(t, err)
+	cached := &apiservice.DiscoverResponse{}
+	require.NoError(t, jsonpb.Unmarshal(bytes.NewReader(raw), cached))
+	assert.Equal(t, apiservice.DiscoverResponse_SERVICES, cached.GetType())
+	assert.Equal(t, "Production", cached.GetService().GetNamespace().GetValue())
+	assert.Equal(t, agentdiscovery.CacheScope(ctx), cached.GetService().GetName().GetValue())
+	assert.Equal(t, apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+		cached.GetService().GetServiceType())
+	require.Len(t, cached.GetServices(), 1)
+	assert.Equal(t, "Production", cached.GetServices()[0].GetNamespace().GetValue())
+	assert.Equal(t, "billing-refunds", cached.GetServices()[0].GetName().GetValue())
+	assert.Equal(t, apiservice.ServiceType_SERVICE_TYPE_AI_AGENT,
+		cached.GetServices()[0].GetServiceType())
+	assert.Equal(t, "agent-team", cached.GetServices()[0].GetMetadata()["owner"])
+
+	response, err = NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	require.Len(t, response.Services, 1)
+	connectorCacheFile := filepath.Join(persistDir, lrplug.ServiceEventKeyToFileName(model.ServiceEventKey{
+		ServiceKey: model.ServiceKey{Namespace: "Production", Service: "connector"},
+		Type:       model.EventAgentServices,
+	}))
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(connectorCacheFile)
+		return statErr == nil
+	}, 5*time.Second, 50*time.Millisecond)
 }
 
 func TestAgentDiscoveryAcceptsMergedHeaderWithoutServiceType(t *testing.T) {
