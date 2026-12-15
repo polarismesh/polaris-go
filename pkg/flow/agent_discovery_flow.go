@@ -85,7 +85,11 @@ func (e *Engine) SyncDiscoverAgentServices(
 func (e *Engine) cacheAgentDiscoveryResponse(
 	ctx context.Context, namespace string, result *model.DiscoverAgentServicesResponse,
 ) {
-	if e.registry == nil || result == nil {
+	if e.registry == nil || result == nil || e.configuration == nil {
+		return
+	}
+	connector := e.configuration.GetGlobal().GetServerConnector()
+	if connector == nil {
 		return
 	}
 	cache, ok := e.registry.(localregistry.AgentDiscoveryCache)
@@ -99,7 +103,8 @@ func (e *Engine) cacheAgentDiscoveryResponse(
 			return
 		}
 	}
-	scope := agentdiscovery.CacheScope(ctx)
+	scope := agentdiscovery.CacheScope(
+		ctx, connector.GetToken(), connector.GetProtocol(), connector.GetAddresses())
 	if err := cache.UpdateAgentServices(
 		namespace, scope, newAgentDiscoveryCacheResponse(namespace, scope, result),
 	); err != nil && e.logCtx != nil {

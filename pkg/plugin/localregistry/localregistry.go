@@ -16,6 +16,7 @@
 package localregistry
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -119,8 +120,8 @@ type AgentDiscoveryCache interface {
 
 // AgentDiscoveryCacheReader 是 LocalRegistry 的可选 Agent 目录读取能力。
 type AgentDiscoveryCacheReader interface {
-	// GetAgentServices 返回指定凭证 scope 的目录快照副本。
-	GetAgentServices(namespace, scope string) (*model.DiscoverAgentServicesResponse, bool)
+	// GetAgentServices 返回当前 SDK 配置和调用凭证对应的目录快照副本。
+	GetAgentServices(ctx context.Context, namespace string) (*model.DiscoverAgentServicesResponse, bool)
 }
 
 // AgentDiscoveryCacheProvider 由 LocalRegistry 代理实现，用于查询真实插件的可选缓存能力。

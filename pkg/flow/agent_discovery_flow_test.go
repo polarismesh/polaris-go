@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	"github.com/polarismesh/polaris-go/internal/agentdiscovery"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/model"
 	"github.com/polarismesh/polaris-go/pkg/plugin/localregistry"
@@ -184,7 +185,34 @@ func TestAgentDiscoveryCacheFailureDoesNotFailQuery(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, response)
 	assert.Equal(t, 1, cache.calls)
-	assert.Equal(t, "connector", cache.scope)
+	connector := engine.configuration.GetGlobal().GetServerConnector()
+	assert.Equal(t, agentdiscovery.CacheScope(
+		context.Background(), connector.GetToken(), connector.GetProtocol(), connector.GetAddresses()),
+		cache.scope)
+}
+
+func TestAgentDiscoveryCacheScopeFollowsConnectorConfig(t *testing.T) {
+	connector := &fakeAgentDiscoveryConnector{response: newAgentDiscoveryTestResponse()}
+	cache := &fakeAgentDiscoveryCache{}
+	engine := newAgentDiscoveryTestEngine(connector)
+	engine.registry = cache
+	serverConnector := engine.configuration.GetGlobal().GetServerConnector()
+	serverConnector.SetToken("connector-a")
+	serverConnector.SetAddresses([]string{"127.0.0.1:8091"})
+
+	_, err := engine.SyncDiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	firstScope := cache.scope
+
+	serverConnector.SetToken("connector-b")
+	serverConnector.SetAddresses([]string{"127.0.0.1:18091"})
+	_, err = engine.SyncDiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+
+	assert.Equal(t, 2, cache.calls)
+	assert.NotEqual(t, firstScope, cache.scope)
 }
 
 func TestAgentDiscoveryFiltersDeduplicatesAndCopiesServices(t *testing.T) {

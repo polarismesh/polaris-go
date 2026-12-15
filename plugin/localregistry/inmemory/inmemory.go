@@ -16,6 +16,7 @@
 package inmemory
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 	apimodel "github.com/polarismesh/specification/source/go/api/v1/model"
 	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 
+	"github.com/polarismesh/polaris-go/internal/agentdiscovery"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/log"
 	"github.com/polarismesh/polaris-go/pkg/model"
@@ -234,9 +236,7 @@ func (g *LocalCache) logServiceMap() {
 // Start 启动插件
 func (g *LocalCache) Start() error {
 	g.loadCacheFromFiles()
-	if g.persistEnable {
-		go g.eliminateExpiredCache()
-	}
+	go g.eliminateExpiredCache()
 	go g.logServiceMap()
 	return nil
 }
@@ -913,7 +913,7 @@ func (g *LocalCache) LoadServices(key *model.ServiceKey) (*common.Notifier, erro
 }
 
 // UpdateAgentServices 将已校验的 Agent 目录响应写入 eventToCacheHandlers。
-// scope 用于隔离按调用方凭证获取的目录结果，连接器级凭证使用 connector scope。
+// scope 用于隔离按有效凭证和后端配置获取的目录结果。
 func (g *LocalCache) UpdateAgentServices(
 	namespace, scope string, response *apiservice.DiscoverResponse,
 ) error {
@@ -946,13 +946,19 @@ func (g *LocalCache) UpdateAgentServices(
 	return nil
 }
 
-// GetAgentServices 返回指定凭证 scope 的 Agent 目录快照副本。
+// GetAgentServices 返回当前 SDK 配置和调用凭证对应的 Agent 目录快照副本。
 func (g *LocalCache) GetAgentServices(
-	namespace, scope string,
+	ctx context.Context, namespace string,
 ) (*model.DiscoverAgentServicesResponse, bool) {
-	if g == nil || g.IsDestroyed() || namespace == "" || scope == "" {
+	if g == nil || g.IsDestroyed() || namespace == "" || g.globalConfig == nil {
 		return nil, false
 	}
+	connector := g.globalConfig.GetGlobal().GetServerConnector()
+	if connector == nil {
+		return nil, false
+	}
+	scope := agentdiscovery.CacheScope(
+		ctx, connector.GetToken(), connector.GetProtocol(), connector.GetAddresses())
 	key := model.ServiceEventKey{
 		ServiceKey: model.ServiceKey{Namespace: namespace, Service: scope},
 		Type:       model.EventAgentServices,
@@ -1012,6 +1018,10 @@ func (g *LocalCache) loadCacheFromFiles() {
 	timeNow := time.Now()
 	persistedServices := g.cachePersistHandler.LoadPersistedServices()
 	for svcKey, message := range persistedServices {
+		if !g.persistEnable && svcKey.Type == model.EventAgentServices {
+			// Agent 目录读取接口不经过 startUseFileCache 开关，关闭持久化时不得暴露磁盘快照。
+			continue
+		}
 		newSvcKey := &model.ServiceEventKey{
 			ServiceKey: svcKey.ServiceKey,
 			Type:       svcKey.Type,
@@ -1059,9 +1069,14 @@ func (g *LocalCache) eliminateExpiredCache() {
 	}
 	expireTicker := time.NewTicker(checkTime)
 	defer expireTicker.Stop()
-	// 执行缓存文件创建和删除操作的定时器，周期为config.DefaultMinTimingInterval(100ms)
-	fileTaskTicker := time.NewTicker(config.DefaultMinTimingInterval)
-	defer fileTaskTicker.Stop()
+	var fileTaskTicker *time.Ticker
+	var fileTaskChan <-chan time.Time
+	if g.persistEnable {
+		// 执行缓存文件创建和删除操作的定时器，周期为config.DefaultMinTimingInterval(100ms)
+		fileTaskTicker = time.NewTicker(config.DefaultMinTimingInterval)
+		defer fileTaskTicker.Stop()
+		fileTaskChan = fileTaskTicker.C
+	}
 	for {
 		select {
 		case <-g.Done():
@@ -1070,6 +1085,11 @@ func (g *LocalCache) eliminateExpiredCache() {
 		case <-expireTicker.C:
 			currentTime := g.globalCtx.Now().UnixNano()
 			g.serviceMap.Range(func(k, v interface{}) bool {
+				svcEvKey := k.(model.ServiceEventKey)
+				if !g.persistEnable && svcEvKey.Type != model.EventAgentServices {
+					// 关闭持久化时保持其他缓存类型原有的不淘汰行为。
+					return true
+				}
 				cacheObjectValue := v.(*CacheObject)
 				svcKey := cacheObjectValue.serviceValueKey.ServiceKey
 				if _, ok := g.serverServicesSet[svcKey]; ok {
@@ -1093,7 +1113,6 @@ func (g *LocalCache) eliminateExpiredCache() {
 				if time.Duration(diffTime) < g.serviceExpireTime {
 					return true
 				}
-				svcEvKey := k.(model.ServiceEventKey)
 				g.logCtx.GetBaseLogger().Infof("%s expired, lastVisited: %v, serviceExpireTime：%v",
 					cacheObjectValue.serviceValueKey, time.Unix(0, lastVisitTime),
 					g.serviceExpireTime)
@@ -1101,7 +1120,7 @@ func (g *LocalCache) eliminateExpiredCache() {
 				g.eventToCacheHandlers[svcEvKey.Type].OnEventDeleted(&svcEvKey, oldValue)
 				return true
 			})
-		case <-fileTaskTicker.C:
+		case <-fileTaskChan:
 			g.persistTasks.Range(func(k, v interface{}) bool {
 				g.persistTasks.Delete(k)
 				cacheFile := k.(string)
