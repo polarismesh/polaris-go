@@ -55,6 +55,7 @@ var (
 )
 
 var _ localregistry.AgentDiscoveryCache = (*LocalCache)(nil)
+var _ localregistry.AgentDiscoveryCacheReader = (*LocalCache)(nil)
 
 // LocalCache 基于内存的本地缓存策略
 type LocalCache struct {
@@ -935,11 +936,47 @@ func (g *LocalCache) UpdateAgentServices(
 	}
 	candidate := NewCacheObject(handler, g, &key)
 	actual, _ := g.serviceMap.LoadOrStore(key, candidate)
-	actual.(*CacheObject).OnServiceUpdate(&serverconnector.ServiceEvent{
+	cacheObject := actual.(*CacheObject)
+	// 查询成功即表示该目录仍在使用，即使 revision 未变化也要刷新访问时间。
+	cacheObject.RefreshLastVisitTime()
+	cacheObject.OnServiceUpdate(&serverconnector.ServiceEvent{
 		ServiceEventKey: key,
 		Value:           response,
 	})
 	return nil
+}
+
+// GetAgentServices 返回指定凭证 scope 的 Agent 目录快照副本。
+func (g *LocalCache) GetAgentServices(
+	namespace, scope string,
+) (*model.DiscoverAgentServicesResponse, bool) {
+	if g == nil || g.IsDestroyed() || namespace == "" || scope == "" {
+		return nil, false
+	}
+	key := model.ServiceEventKey{
+		ServiceKey: model.ServiceKey{Namespace: namespace, Service: scope},
+		Type:       model.EventAgentServices,
+	}
+	value, ok := g.serviceMap.Load(key)
+	if !ok {
+		return nil, false
+	}
+	cacheObject, ok := value.(*CacheObject)
+	if !ok {
+		return nil, false
+	}
+	cachedValue := cacheObject.LoadValue(true)
+	if reflect2.IsNil(cachedValue) {
+		return nil, false
+	}
+	agentServices, ok := cachedValue.(*pb.AgentServicesProto)
+	if !ok || !agentServices.IsInitialized() {
+		return nil, false
+	}
+	return &model.DiscoverAgentServicesResponse{
+		CatalogRevision: agentServices.GetRevision(),
+		Services:        agentServices.GetServices(),
+	}, true
 }
 
 // LoadServiceNearByRouteRule 非阻塞发起配置加载

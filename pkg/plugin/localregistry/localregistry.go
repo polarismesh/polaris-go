@@ -117,6 +117,12 @@ type AgentDiscoveryCache interface {
 	UpdateAgentServices(namespace, scope string, response *apiservice.DiscoverResponse) error
 }
 
+// AgentDiscoveryCacheReader 是 LocalRegistry 的可选 Agent 目录读取能力。
+type AgentDiscoveryCacheReader interface {
+	// GetAgentServices 返回指定凭证 scope 的目录快照副本。
+	GetAgentServices(namespace, scope string) (*model.DiscoverAgentServicesResponse, bool)
+}
+
 // AgentDiscoveryCacheProvider 由 LocalRegistry 代理实现，用于查询真实插件的可选缓存能力。
 type AgentDiscoveryCacheProvider interface {
 	// GetAgentDiscoveryCache 返回真实插件的 Agent 目录缓存能力。

@@ -41,6 +41,8 @@ import (
 	"github.com/polarismesh/polaris-go/internal/agentdiscovery"
 	"github.com/polarismesh/polaris-go/pkg/config"
 	"github.com/polarismesh/polaris-go/pkg/model"
+	"github.com/polarismesh/polaris-go/pkg/plugin/common"
+	"github.com/polarismesh/polaris-go/pkg/plugin/localregistry"
 	lrplug "github.com/polarismesh/polaris-go/plugin/localregistry/common"
 )
 
@@ -111,6 +113,21 @@ func newAgentDiscoverySDKContext(t *testing.T, address string) sdkapi.SDKContext
 	sdkContext, err := sdkapi.InitContextByConfig(cfg)
 	require.NoError(t, err)
 	return sdkContext
+}
+
+func newAgentDiscoveryCacheReader(
+	t *testing.T, sdkContext sdkapi.SDKContext,
+) localregistry.AgentDiscoveryCacheReader {
+	t.Helper()
+	plugin, err := sdkContext.GetPlugins().GetPlugin(common.TypeLocalRegistry, config.DefaultLocalCache)
+	require.NoError(t, err)
+	provider, ok := plugin.(localregistry.AgentDiscoveryCacheProvider)
+	require.True(t, ok, "local registry proxy does not expose Agent discovery cache")
+	cache, ok := provider.GetAgentDiscoveryCache()
+	require.True(t, ok, "local registry does not support Agent discovery cache")
+	reader, ok := cache.(localregistry.AgentDiscoveryCacheReader)
+	require.True(t, ok, "local registry does not expose persisted Agent catalogs")
+	return reader
 }
 
 func newAgentCatalogResponse(
@@ -395,6 +412,137 @@ func TestAgentDiscoveryPersistsValidatedCatalog(t *testing.T) {
 		_, statErr := os.Stat(connectorCacheFile)
 		return statErr == nil
 	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func TestAgentDiscoveryKeepsActiveCatalogBeyondTTL(t *testing.T) {
+	server := &agentDiscoveryGRPCServer{handler: func(
+		context.Context, *apiservice.DiscoverRequest, metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		return newAgentCatalogResponse("Production", "catalog-revision-1",
+			newAgentCatalogService("Production", "billing-refunds", nil),
+		), nil
+	}}
+	persistDir := t.TempDir()
+	cfg := config.NewDefaultConfiguration([]string{startAgentDiscoveryServer(t, server)})
+	cfg.GetGlobal().GetAPI().SetTimeout(2 * time.Second)
+	cfg.GetConsumer().GetLocalCache().SetPersistDir(persistDir)
+	cfg.GetConsumer().GetLocalCache().SetServiceExpireTime(5 * time.Second)
+	sdkContext, err := sdkapi.InitContextByConfig(cfg)
+	require.NoError(t, err)
+	defer sdkContext.Destroy()
+
+	ctx := newAgentDiscoveryCallContext("call-token")
+	discovery := NewAgentDiscoveryAPIByContext(sdkContext)
+	request := &model.DiscoverAgentServicesRequest{Namespace: "Production"}
+	response, err := discovery.DiscoverAgentServices(ctx, request)
+	require.NoError(t, err)
+	require.Len(t, response.Services, 1)
+
+	cacheFile := filepath.Join(persistDir, lrplug.ServiceEventKeyToFileName(model.ServiceEventKey{
+		ServiceKey: model.ServiceKey{
+			Namespace: "Production",
+			Service:   agentdiscovery.CacheScope(ctx),
+		},
+		Type: model.EventAgentServices,
+	}))
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(cacheFile)
+		return statErr == nil
+	}, 5*time.Second, 50*time.Millisecond)
+
+	deadline := time.Now().Add(8 * time.Second)
+	nextQuery := time.Now()
+	for time.Now().Before(deadline) {
+		if !time.Now().Before(nextQuery) {
+			response, err = discovery.DiscoverAgentServices(ctx, request)
+			require.NoError(t, err)
+			require.Len(t, response.Services, 1)
+			nextQuery = nextQuery.Add(125 * time.Millisecond)
+		}
+		if _, statErr := os.Stat(cacheFile); statErr != nil {
+			t.Fatalf("active Agent catalog cache file was removed: %v", statErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAgentDiscoveryReloadsPersistedCatalogByScope(t *testing.T) {
+	server := &agentDiscoveryGRPCServer{handler: func(
+		_ context.Context, _ *apiservice.DiscoverRequest, headers metadata.MD,
+	) (*apiservice.DiscoverResponse, error) {
+		name := "connector-agent"
+		revision := "connector-revision"
+		if tokens := headers.Get("x-polaris-token"); len(tokens) > 0 {
+			switch tokens[0] {
+			case "token-a":
+				name, revision = "token-a-agent", "token-a-revision"
+			case "token-b":
+				name, revision = "token-b-agent", "token-b-revision"
+			}
+		}
+		return newAgentCatalogResponse("Production", revision,
+			newAgentCatalogService("Production", name, nil),
+		), nil
+	}}
+	address := startAgentDiscoveryServer(t, server)
+	persistDir := t.TempDir()
+	newContext := func() sdkapi.SDKContext {
+		t.Helper()
+		cfg := config.NewDefaultConfiguration([]string{address})
+		cfg.GetGlobal().GetAPI().SetTimeout(2 * time.Second)
+		cfg.GetConsumer().GetLocalCache().SetPersistDir(persistDir)
+		sdkContext, err := sdkapi.InitContextByConfig(cfg)
+		require.NoError(t, err)
+		return sdkContext
+	}
+
+	firstContext := newContext()
+	discovery := NewAgentDiscoveryAPIByContext(firstContext)
+	request := &model.DiscoverAgentServicesRequest{Namespace: "Production"}
+	tokenA := newAgentDiscoveryCallContext("token-a")
+	tokenB := newAgentDiscoveryCallContext("token-b")
+	for _, ctx := range []context.Context{tokenA, tokenB, context.Background()} {
+		response, err := discovery.DiscoverAgentServices(ctx, request)
+		require.NoError(t, err)
+		require.Len(t, response.Services, 1)
+	}
+	for _, scope := range []string{
+		agentdiscovery.CacheScope(tokenA),
+		agentdiscovery.CacheScope(tokenB),
+		agentdiscovery.CacheScope(context.Background()),
+	} {
+		cacheFile := filepath.Join(persistDir, lrplug.ServiceEventKeyToFileName(model.ServiceEventKey{
+			ServiceKey: model.ServiceKey{Namespace: "Production", Service: scope},
+			Type:       model.EventAgentServices,
+		}))
+		require.Eventually(t, func() bool {
+			_, statErr := os.Stat(cacheFile)
+			return statErr == nil
+		}, 5*time.Second, 50*time.Millisecond)
+	}
+	firstContext.Destroy()
+
+	secondContext := newContext()
+	defer secondContext.Destroy()
+	reader := newAgentDiscoveryCacheReader(t, secondContext)
+	for scope, expected := range map[string]struct {
+		name     string
+		revision string
+	}{
+		agentdiscovery.CacheScope(tokenA):               {name: "token-a-agent", revision: "token-a-revision"},
+		agentdiscovery.CacheScope(tokenB):               {name: "token-b-agent", revision: "token-b-revision"},
+		agentdiscovery.CacheScope(context.Background()): {name: "connector-agent", revision: "connector-revision"},
+	} {
+		cached, ok := reader.GetAgentServices("Production", scope)
+		require.True(t, ok, "persisted Agent catalog scope %s was not reloaded", scope)
+		require.Equal(t, expected.revision, cached.CatalogRevision)
+		require.Len(t, cached.Services, 1)
+		assert.Equal(t, expected.name, cached.Services[0].Name)
+		assert.Equal(t, model.ServiceTypeAIAgent, cached.Services[0].Type)
+	}
+	_, ok := reader.GetAgentServices("Production", agentdiscovery.CacheScope(
+		newAgentDiscoveryCallContext("unknown-token")))
+	assert.False(t, ok, "an unknown credential scope must not read another persisted catalog")
 }
 
 func TestAgentDiscoveryAcceptsMergedHeaderWithoutServiceType(t *testing.T) {
