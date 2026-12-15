@@ -57,6 +57,10 @@ jobs:
             -coverprofile=coverage_api_unit.txt \
             -coverpkg=github.com/polarismesh/polaris-go/api
 
+      # Root-package tests include loopback gRPC fixtures for public API behavior.
+      - name: Run root package tests with race detector
+        run: go test -race -count=1 -timeout=10m .
+
       # Run tests
       - name: run tests
         continue-on-error: true

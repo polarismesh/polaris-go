@@ -62,6 +62,8 @@ type Engine struct {
 	skillConnector skillconnector.SkillConnector
 	// Service Contract 可选连接能力
 	contractConnector serverconnector.ServiceContractConnector
+	// Agent 服务目录可选连接能力
+	agentDiscoveryConnector serverconnector.AgentDiscoveryConnector
 	// Skill 编排流程
 	skillFlow *skillflow.Flow
 	// 服务本地缓存
@@ -134,6 +136,7 @@ func InitFlowEngine(flowEngine *Engine, initContext plugin.InitContext) (err err
 		return err
 	}
 	flowEngine.contractConnector, _ = flowEngine.connector.(serverconnector.ServiceContractConnector)
+	flowEngine.agentDiscoveryConnector, _ = flowEngine.connector.(serverconnector.AgentDiscoveryConnector)
 	flowEngine.serverServices = config.GetServerServices(cfg)
 	// 加载本地缓存插件
 	flowEngine.registry, err = data.GetRegistry(cfg, plugins)

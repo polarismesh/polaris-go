@@ -200,13 +200,18 @@ func (s *CacheObject) isValueAvailable() bool {
 // LoadValue 判断缓存值是否可读取
 func (s *CacheObject) LoadValue(updateVisitTime bool) interface{} {
 	if updateVisitTime {
-		atomic.StoreInt64(&s.lastVisitTime, clock.GetClock().Now().UnixNano())
+		s.RefreshLastVisitTime()
 	}
 	value := s.value.Load()
 	if reflect2.IsNil(value) {
 		return nil
 	}
 	return value
+}
+
+// RefreshLastVisitTime 将缓存条目标记为当前仍在使用。
+func (s *CacheObject) RefreshLastVisitTime() {
+	atomic.StoreInt64(&s.lastVisitTime, clock.GetClock().Now().UnixNano())
 }
 
 // 触发服务新增事件

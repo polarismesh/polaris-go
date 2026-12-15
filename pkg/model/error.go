@@ -98,8 +98,10 @@ const (
 	ErrCodeServicePreconditionFailed ErrCode = BaseIndexErrCode + 31
 	// ErrCodeServiceContractDisabled Service Contract API 未启用
 	ErrCodeServiceContractDisabled ErrCode = BaseIndexErrCode + 32
+	// ErrCodeAgentDiscoveryUnsupported 当前连接器或服务端不支持 Agent 服务目录查询
+	ErrCodeAgentDiscoveryUnsupported ErrCode = BaseIndexErrCode + 33
 	// ErrCodeCount 接口错误码数量，每添加了一个错误码，将这个数值加1
-	ErrCodeCount = 34
+	ErrCodeCount = 35
 )
 
 const (
@@ -277,6 +279,7 @@ var errCodeString = map[ErrCode]string{
 	ErrCodeServiceNotEmpty:           "ErrCodeServiceNotEmpty",
 	ErrCodeServicePreconditionFailed: "ErrCodeServicePreconditionFailed",
 	ErrCodeServiceContractDisabled:   "ErrCodeServiceContractDisabled",
+	ErrCodeAgentDiscoveryUnsupported: "ErrCodeAgentDiscoveryUnsupported",
 }
 
 var errCodeArray = []ErrCode{ErrCodeSuccess, ErrCodeUnknown, ErrCodeAPIInvalidArgument,
@@ -289,6 +292,7 @@ var errCodeArray = []ErrCode{ErrCodeSuccess, ErrCodeUnknown, ErrCodeAPIInvalidAr
 	ErrCodeSkillNotConfigured, ErrCodeSkillNotFound, ErrCodeSkillPackageInvalid,
 	ErrCodeMCPNotConfigured, ErrCodeServiceContractNotFound, ErrCodeServiceNotEmpty,
 	ErrCodeServicePreconditionFailed, ErrCodeServiceContractDisabled,
+	ErrCodeAgentDiscoveryUnsupported,
 }
 
 // ErrCodeFromIndex 根据错误码索引返回错误码
@@ -351,6 +355,7 @@ var errCodeTypeMap = map[ErrCode]ErrCodeType{
 	ErrCodeServiceNotEmpty:           UserError,
 	ErrCodeServicePreconditionFailed: UserError,
 	ErrCodeServiceContractDisabled:   UserError,
+	ErrCodeAgentDiscoveryUnsupported: PolarisError,
 }
 
 // GetErrCodeType 获取错误码类型

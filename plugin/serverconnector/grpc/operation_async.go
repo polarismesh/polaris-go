@@ -19,6 +19,7 @@ package grpc
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
@@ -55,6 +56,9 @@ type Connector struct {
 	hasPrintedReady uint32
 	token           string
 	logCtx          *log.ContextLogger
+	// Agent 目录查询限制同时进行的连接借用，避免无法取消的 GetConnection 持续堆积。
+	agentDiscoveryConnOnce sync.Once
+	agentDiscoveryConnSlot chan struct{}
 }
 
 // Type 插件类型

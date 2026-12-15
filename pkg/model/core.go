@@ -50,6 +50,8 @@ const (
 	EventLane EventType = 0x2011
 	// EventServiceContract 服务契约
 	EventServiceContract EventType = 0x2012
+	// EventAgentServices AI Agent 服务目录
+	EventAgentServices EventType = 0x2013
 )
 
 // RegistryValue 存储于sdk缓存中的对象，包括服务实例和服务路由
@@ -88,6 +90,7 @@ var (
 		EventBlockAllowRule:  "block_allow_rule",
 		EventLane:            "lane",
 		EventServiceContract: "service_contract",
+		EventAgentServices:   "agent_services",
 	}
 
 	presentToEventType = map[string]EventType{
@@ -102,6 +105,7 @@ var (
 		"block_allow_rule":  EventBlockAllowRule,
 		"lane":              EventLane,
 		"service_contract":  EventServiceContract,
+		"agent_services":    EventAgentServices,
 	}
 )
 

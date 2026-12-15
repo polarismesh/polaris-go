@@ -16,6 +16,7 @@
 package serverconnector
 
 import (
+	"context"
 	"time"
 
 	"github.com/golang/protobuf/proto"
@@ -103,6 +104,15 @@ type ServiceContractConnector interface {
 	GetServiceContract(
 		req *apiservice.ServiceContract, timeout time.Duration,
 	) (*apiservice.ServiceContract, error)
+}
+
+// AgentDiscoveryConnector 是支持 Agent 服务目录查询的可选 ServerConnector 能力。
+// 独立扩展接口避免破坏已有第三方 ServerConnector 实现。
+type AgentDiscoveryConnector interface {
+	// DiscoverAgent 使用调用方 Context 发起一次独立的 Agent 服务目录查询。
+	DiscoverAgent(
+		ctx context.Context, req *apiservice.DiscoverRequest,
+	) (*apiservice.DiscoverResponse, error)
 }
 
 // ClientEventStream WatchClientEvents 双向流封装。
