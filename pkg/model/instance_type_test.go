@@ -31,9 +31,9 @@ func TestNormalizeInstanceType(t *testing.T) {
 		{InstanceTypeMCP, InstanceTypeMCP},
 		{" MCP ", InstanceTypeMCP},
 		{InstanceTypeAgent, InstanceTypeAgent},
-		{InstanceTypeA2A, InstanceTypeAgent},
-		{" A2A ", InstanceTypeAgent},
-		{"a2a", InstanceTypeAgent},
+		{InstanceTypeA2A, InstanceTypeA2A},
+		{" A2A ", InstanceTypeA2A},
+		{"a2a", InstanceTypeA2A},
 		{" Agent ", InstanceTypeAgent},
 		{"unbounded-value", InstanceTypeMicroservice},
 	}
@@ -68,8 +68,10 @@ func TestServiceCallResultInstanceType(t *testing.T) {
 	result.SetInstanceType(InstanceTypeMCP)
 	assert.Equal(t, InstanceTypeMCP, result.GetInstanceType())
 	result.SetInstanceType(InstanceTypeA2A)
-	assert.Equal(t, InstanceTypeAgent, result.GetInstanceType())
+	assert.True(t, result.GetInstanceType() == InstanceTypeA2A)
 	assert.Equal(t, InstanceTypeA2A, NormalizeLegacyInstanceType(result.GetInstanceType()))
+	result.SetInstanceType(InstanceTypeAgent)
+	assert.True(t, result.GetInstanceType() == InstanceTypeAgent)
 	result.InstanceType = "caller-controlled"
 	assert.Equal(t, InstanceTypeMicroservice, result.GetInstanceType())
 }

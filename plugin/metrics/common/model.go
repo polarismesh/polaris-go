@@ -91,6 +91,16 @@ const (
 
 type LabelValueSupplier func(val interface{}) string
 
+// NormalizeV2InstanceType 将公开模型类型收敛到 v2 指标维度。
+// a2a 与 agent 都映射为 agent，其他公开类型保持归一化结果。
+func NormalizeV2InstanceType(value model.InstanceType) model.InstanceType {
+	normalized := model.NormalizeInstanceType(value)
+	if normalized == model.InstanceTypeA2A {
+		return model.InstanceTypeAgent
+	}
+	return normalized
+}
+
 var (
 	// InstanceGaugeLabelOrder 实例监控指标的label顺序
 	InstanceGaugeLabelOrder map[string]LabelValueSupplier = map[string]LabelValueSupplier{

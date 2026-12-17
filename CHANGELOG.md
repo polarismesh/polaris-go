@@ -20,7 +20,8 @@
   `mcp-streamable-http`、`mcp-sse` 和 `mcp-stdio` 校验。
 - **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`。`reportVersion: 1`
   的 Prometheus 指标和审计继续输出 `callee_instance_type=microservice|mcp|a2a`；
-  `reportVersion: 2` 将 A2A 输入统一归一为 `agent`。
+  公开的 `NormalizeInstanceType`、`SetInstanceType` 和 `GetInstanceType` 保留
+  `a2a` / `agent` 各自语义；`reportVersion: 2` 仅在指标边界将 A2A 统一归一为 `agent`。
 - **MCP / Agent v2 调用指标**：`ServiceCallResult` 新增可选 `ToolName`、
   `HTTPStatus` 和 `CompletedAt`。Prometheus `reportVersion: 2` 导出七项调用指标，
   其中 `upstream_rq_timeout` 为总耗时，耗时保留小数毫秒；Push 按实例类型和 UTC

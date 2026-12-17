@@ -225,7 +225,7 @@ func (m *v2PushManager) seal() {
 	var partitions []statcommon.V2Partition
 	for _, group := range groups {
 		partition := group.Partition
-		instanceType := model.NormalizeInstanceType(model.InstanceType(partition.InstanceType))
+		instanceType := statcommon.NormalizeV2InstanceType(model.InstanceType(partition.InstanceType))
 		if instanceType == model.InstanceTypeMicroservice {
 			continue
 		}
@@ -399,7 +399,7 @@ func v2PushURL(address string, instanceType model.InstanceType) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	suffix := v2PushPathPrefix + string(model.NormalizeInstanceType(instanceType))
+	suffix := v2PushPathPrefix + string(statcommon.NormalizeV2InstanceType(instanceType))
 	base := strings.TrimSuffix(target.EscapedPath(), "/")
 	target.RawPath = base + suffix
 	target.Path, err = url.PathUnescape(target.RawPath)

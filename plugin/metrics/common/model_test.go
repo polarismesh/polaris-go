@@ -33,6 +33,21 @@ func (m *metricInstance) GetHost() string      { return "127.0.0.1" }
 func (m *metricInstance) GetPort() uint32      { return 8080 }
 func (m *metricInstance) GetLogicSet() string  { return "" }
 
+func TestNormalizeV2InstanceType(t *testing.T) {
+	for _, test := range []struct {
+		input    model.InstanceType
+		expected model.InstanceType
+	}{
+		{"", model.InstanceTypeMicroservice},
+		{model.InstanceTypeMCP, model.InstanceTypeMCP},
+		{model.InstanceTypeA2A, model.InstanceTypeAgent},
+		{model.InstanceTypeAgent, model.InstanceTypeAgent},
+		{"caller-controlled", model.InstanceTypeMicroservice},
+	} {
+		assert.Equal(t, test.expected, NormalizeV2InstanceType(test.input), "input=%q", test.input)
+	}
+}
+
 func TestConvertInsGaugeToLabelsInstanceType(t *testing.T) {
 	for _, test := range []struct {
 		input    model.InstanceType

@@ -165,7 +165,7 @@ func normalizeV2Observation(result *model.ServiceCallResult, labels map[string]s
 	if instanceType == "" {
 		instanceType = result.GetInstanceType()
 	}
-	partition.InstanceType = string(model.NormalizeInstanceType(instanceType))
+	partition.InstanceType = string(NormalizeV2InstanceType(instanceType))
 	normalized := copyLabels(labels)
 	normalized[CalleeInstanceType] = partition.InstanceType
 	return partition, normalized

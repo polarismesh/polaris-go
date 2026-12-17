@@ -34,14 +34,16 @@ const (
 	InstanceTypeA2A InstanceType = "a2a"
 )
 
-// NormalizeInstanceType 将任意输入收敛到 v2 指标维度，零值和未知值均视为 microservice。
-// a2a 与 agent 都归一化为 agent。
+// NormalizeInstanceType 将任意输入收敛到公开模型支持的有限类型，零值和未知值均视为 microservice。
+// a2a 与 agent 保留各自的公开取值，v2 指标边界再统一为 agent。
 func NormalizeInstanceType(value InstanceType) InstanceType {
 	switch InstanceType(strings.ToLower(strings.TrimSpace(string(value)))) {
 	case InstanceTypeMCP:
 		return InstanceTypeMCP
-	case InstanceTypeAgent, InstanceTypeA2A:
+	case InstanceTypeAgent:
 		return InstanceTypeAgent
+	case InstanceTypeA2A:
+		return InstanceTypeA2A
 	default:
 		return InstanceTypeMicroservice
 	}

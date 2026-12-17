@@ -295,14 +295,14 @@ func (s *PrometheusReporter) initServiceCallGroups() error {
 			statcommon.ServiceCallStrategy, statcommon.ServiceCallLabelOrder); err != nil {
 			return err
 		}
-		s.serviceCallGroups[model.NormalizeInstanceType(instanceType)] = group
+		s.serviceCallGroups[statcommon.NormalizeV2InstanceType(instanceType)] = group
 	}
 	return nil
 }
 
 // serviceCallGroupFor 返回实例类型对应的分组；未初始化分组时回退到主 registry。
 func (s *PrometheusReporter) serviceCallGroupFor(instanceType model.InstanceType) *serviceCallGroup {
-	if group, ok := s.serviceCallGroups[model.NormalizeInstanceType(instanceType)]; ok {
+	if group, ok := s.serviceCallGroups[statcommon.NormalizeV2InstanceType(instanceType)]; ok {
 		return group
 	}
 	return &serviceCallGroup{
@@ -364,13 +364,13 @@ func (s *PrometheusReporter) useV2(val *model.ServiceCallResult) bool {
 	if s.cfg.Type != _metricsPush {
 		return true
 	}
-	return model.NormalizeInstanceType(val.GetInstanceType()) != model.InstanceTypeMicroservice
+	return statcommon.NormalizeV2InstanceType(val.GetInstanceType()) != model.InstanceTypeMicroservice
 }
 
 // v2Partition 返回 v2 窗口分区。Push 模式按 UTC 完成分钟划分，完成时间未填时用收到结果的时刻。
 func (s *PrometheusReporter) v2Partition(val *model.ServiceCallResult) statcommon.V2Partition {
 	partition := statcommon.V2Partition{
-		InstanceType: string(model.NormalizeInstanceType(val.GetInstanceType())),
+		InstanceType: string(statcommon.NormalizeV2InstanceType(val.GetInstanceType())),
 	}
 	if s.cfg != nil && s.cfg.Type == _metricsPush {
 		completedAt := val.GetCompletedAt()
