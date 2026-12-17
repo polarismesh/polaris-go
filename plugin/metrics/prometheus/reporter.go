@@ -28,7 +28,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/client_golang/prometheus/push"
 	dto "github.com/prometheus/client_model/go"
 
@@ -160,9 +159,7 @@ func (s *PrometheusReporter) Init(ctx *plugin.InitContext) error {
 		adminPort := ctx.Config.GetGlobal().GetAdmin().GetPort()
 		if s.cfg.port == adminPort {
 			log.GetBaseLogger().Infof("[metrics]init action, pull port is same as admin port, register metrics path")
-			mh := &metricsHttpHandler{
-				handler: promhttp.HandlerFor(s.gatherer(), promhttp.HandlerOpts{}),
-			}
+			mh := &publishedMetricsHandler{reporter: s}
 			s.initCtx.Config.GetGlobal().GetAdmin().RegisterPath(model.AdminHandler{
 				Path:        "/metrics",
 				HandlerFunc: mh.ServeHTTP,
@@ -486,18 +483,6 @@ func (s *PrometheusReporter) Destroy() error {
 	return nil
 }
 
-type metricsHttpHandler struct {
-	handler http.Handler
-	lock    sync.RWMutex
-}
-
-// ServeHTTP 提供 prometheus http 服务.
-func (p *metricsHttpHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	p.handler.ServeHTTP(writer, request)
-}
-
 type ReportAction interface {
 	Init(initCtx *plugin.InitContext, reporter *PrometheusReporter)
 	Run(ctx context.Context)
@@ -628,9 +613,7 @@ func (pa *PullAction) serve(ctx context.Context) {
 	pa.bindPort.Store(int32(ln.Addr().(*net.TCPAddr).Port))
 	pa.listenerMu.Unlock()
 
-	handler := metricsHttpHandler{
-		handler: promhttp.HandlerFor(pa.reporter.gatherer(), promhttp.HandlerOpts{}),
-	}
+	handler := publishedMetricsHandler{reporter: pa.reporter}
 	pa.reporter.logCtx.GetStatReportLogger().Infof("[metrics][pull] start metrics http-server address: %s", ln.Addr())
 	if err := http.Serve(ln, &handler); err != nil && ctx.Err() == nil {
 		pa.reporter.logCtx.GetStatReportLogger().Errorf("[metrics][pull] start metrics http-server fail : %s", err)

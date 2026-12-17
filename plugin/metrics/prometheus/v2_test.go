@@ -140,6 +140,26 @@ func TestV2PullExportsSevenMetricsAndClearsMissingSeries(t *testing.T) {
 	}
 }
 
+func TestV2PullWindowIDChangesForIdenticalWindows(t *testing.T) {
+	reporter := newV2Reporter(t, _metricsPull)
+	result := newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", time.Millisecond)
+	labels := statcommon.ConvertInsGaugeToLabels(result, reporter.clientIP)
+	var windowIDs, bodies []string
+	for i := 0; i < 2; i++ {
+		reporter.v2Collector.Observe(result, labels, reporter.v2Partition(result))
+		reporter.applyV2Pull()
+		recorder := httptest.NewRecorder()
+		(&publishedMetricsHandler{reporter: reporter}).ServeHTTP(
+			recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		require.Equal(t, http.StatusOK, recorder.Code)
+		windowIDs = append(windowIDs, recorder.Header().Get(v2PullWindowIDHeader))
+		bodies = append(bodies, recorder.Body.String())
+	}
+	require.NotEmpty(t, windowIDs[0])
+	require.NotEqual(t, windowIDs[0], windowIDs[1])
+	require.Equal(t, bodies[0], bodies[1])
+}
+
 func TestV2PullContinuesAfterInvalidLabels(t *testing.T) {
 	reporter := newV2Reporter(t, _metricsPull)
 	reportCall := func(service, tool string) {
