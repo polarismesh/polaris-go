@@ -133,6 +133,19 @@ func TestBuildAuditEntry_Fallbacks(t *testing.T) {
 	}
 }
 
+// TestBuildAuditEntry_PreservesLegacyA2AInstanceType 测试场景:v1 审计维度不随 v2 agent 标签迁移。
+func TestBuildAuditEntry_PreservesLegacyA2AInstanceType(t *testing.T) {
+	now := time.Date(2026, 7, 17, 15, 30, 0, 0, time.UTC)
+	for _, instanceType := range []model.InstanceType{model.InstanceTypeA2A, model.InstanceTypeAgent} {
+		r := &model.ServiceCallResult{}
+		r.SetInstanceType(instanceType)
+		e := buildAuditEntry(r, "127.0.0.1", "client-uid-a2a", now)
+		if e.CalleeInstanceType != string(model.InstanceTypeA2A) {
+			t.Errorf("calleeInstanceType should preserve v1 a2a, got %s", e.CalleeInstanceType)
+		}
+	}
+}
+
 // TestBuildAuditEntry_NilPointers 测试场景:CalledInstance/Delay/RetCode 为 nil 时不 panic。
 func TestBuildAuditEntry_NilPointers(t *testing.T) {
 	now := time.Now()

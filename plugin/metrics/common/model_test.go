@@ -40,8 +40,8 @@ func TestConvertInsGaugeToLabelsInstanceType(t *testing.T) {
 	}{
 		{"", string(model.InstanceTypeMicroservice)},
 		{model.InstanceTypeMCP, string(model.InstanceTypeMCP)},
-		{model.InstanceTypeAgent, string(model.InstanceTypeAgent)},
-		{"a2a", string(model.InstanceTypeAgent)},
+		{model.InstanceTypeAgent, string(model.InstanceTypeA2A)},
+		{"a2a", string(model.InstanceTypeA2A)},
 		{"caller-controlled", string(model.InstanceTypeMicroservice)},
 	} {
 		gauge := &model.ServiceCallResult{CalledInstance: &metricInstance{}, InstanceType: test.input}

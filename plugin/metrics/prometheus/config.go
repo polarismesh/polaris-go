@@ -54,6 +54,10 @@ type Config struct {
 	// 和 instance（SDKContextID）作为分组标签。普通微服务、限流和熔断只按
 	// instance 分组。默认关闭。
 	PushByInstanceType bool `yaml:"pushByInstanceType"`
+	// PushGatewayBatchSemantics 确认接收端实现 v2 批次语义：按
+	// (SDKContextID, callee_instance_type, batch_id) 幂等，并按完成分钟累加。
+	// reportVersion 2 的 push 模式必须显式开启；标准 Pushgateway 的 PUT 会覆盖同分组，不满足该契约。
+	PushGatewayBatchSemantics bool `yaml:"pushGatewayBatchSemantics"`
 	// ReportVersion 指标口径版本，缺省 1。2 表示 v2 七项服务调用指标：
 	// 总耗时、4xx/5xx 和最小耗时，按窗口封存，不为空闲序列补 0。
 	ReportVersion int `yaml:"reportVersion"`
@@ -66,6 +70,10 @@ func (c *Config) Verify() error {
 	}
 	if c.Interval < 0 {
 		return fmt.Errorf("prometheus interval must be positive, got %s", c.Interval)
+	}
+	if c.Type == _metricsPush && c.ReportVersion == 2 && !c.PushGatewayBatchSemantics {
+		return fmt.Errorf("prometheus reportVersion 2 push mode requires pushGatewayBatchSemantics=true " +
+			"for a Polaris Pushgateway with idempotent batch support")
 	}
 	if c.Type == _metricsPush && strings.TrimSpace(c.Address) != "" {
 		_, err := parsePushGatewayAddress(c.Address)

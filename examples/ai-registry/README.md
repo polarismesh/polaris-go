@@ -66,7 +66,12 @@ skillAPI := api.NewSkillAPIByContext(ctx)
   NotFound、鉴权、协议和内容校验错误不会被掩盖。
 - MCP metadata helper 负责 `mcp-server-name`、`mcp-protocol-version` 和
   `mcp-endpoint-path`；Tool/Resource/Prompt 使用 Service Contract feature `101/102/103`。
-- 服务调用指标新增受限维度 `callee_instance_type=microservice|mcp|a2a`。
+- 服务调用指标维度按版本隔离：`reportVersion: 1` 和审计输出
+  `callee_instance_type=microservice|mcp|a2a`；`reportVersion: 2` 输出
+  `callee_instance_type=microservice|mcp|agent`。
+- `reportVersion: 2` 且 `type: push` 只支持实现批次语义的 Polaris Pushgateway，必须显式配置
+  `pushGatewayBatchSemantics: true`。接收端按 `(SDKContextID, callee_instance_type, batch_id)`
+  幂等，并按请求头中的 UTC 完成分钟累加；标准 Pushgateway 的 PUT 会覆盖同分组，不满足该契约。
 
 完整调用流程见 [main.go](main.go)，真实服务端用例和清理边界见 [test.md](test.md)。
 

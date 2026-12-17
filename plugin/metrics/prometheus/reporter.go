@@ -295,7 +295,7 @@ func (s *PrometheusReporter) initServiceCallGroups() error {
 			statcommon.ServiceCallStrategy, statcommon.ServiceCallLabelOrder); err != nil {
 			return err
 		}
-		s.serviceCallGroups[instanceType] = group
+		s.serviceCallGroups[model.NormalizeInstanceType(instanceType)] = group
 	}
 	return nil
 }
@@ -830,7 +830,9 @@ func (pa *PushAction) buildPushers(address string) {
 		return
 	}
 	if len(pa.typePushers) == 0 {
-		for _, instanceType := range []model.InstanceType{model.InstanceTypeMicroservice, model.InstanceTypeMCP, model.InstanceTypeAgent} {
+		for _, instanceType := range []model.InstanceType{
+			model.InstanceTypeMicroservice, model.InstanceTypeMCP, model.InstanceTypeA2A,
+		} {
 			if pa.v2 != nil && instanceType != model.InstanceTypeMicroservice {
 				continue
 			}
@@ -874,9 +876,9 @@ func (pa *PushAction) pushLegacyGroup(ctx context.Context, pusher *push.Pusher, 
 }
 
 func (pa *PushAction) publishLegacyAuxiliaryMetrics() bool {
-	hasRateLimitData := pa.reporter.rateLimitCollector.PublishAndAdvance(pa.reporter.metricVecCaches)
+	_, rateLimitChanged := pa.reporter.rateLimitCollector.PublishAndAdvanceWithChange(pa.reporter.metricVecCaches)
 	statcommon.PutDataFromContainerInOrder(pa.reporter.metricVecCaches, pa.reporter.circuitBreakerCollector, 0)
-	return hasRateLimitData || len(pa.reporter.circuitBreakerCollector.CollectValues()) > 0
+	return rateLimitChanged || len(pa.reporter.circuitBreakerCollector.CollectValues()) > 0
 }
 
 // push publishes fresh windows and retries any group whose previous snapshot is still pending.
@@ -900,7 +902,7 @@ func (pa *PushAction) push(ctx context.Context) error {
 		if tp.pending {
 			continue
 		}
-		tp.pending = tp.group.insCollector.PublishAndAdvance(tp.group.metricVecCaches)
+		_, tp.pending = tp.group.insCollector.PublishAndAdvanceWithChange(tp.group.metricVecCaches)
 		if tp.instanceType == model.InstanceTypeMicroservice && pa.publishLegacyAuxiliaryMetrics() {
 			tp.pending = true
 		}

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -61,8 +62,11 @@ func newV2Reporter(t *testing.T, mode string) *PrometheusReporter {
 		rateLimitCollector:      statcommon.NewStatInfoRevisionCollector(),
 		circuitBreakerCollector: statcommon.NewStatInfoStatefulCollector(),
 		clientIP:                "127.0.0.1",
-		cfg:                     &Config{Type: mode, ReportVersion: 2},
-		logCtx:                  &polarislog.ContextLogger{},
+		cfg: &Config{
+			Type: mode, ReportVersion: 2,
+			PushGatewayBatchSemantics: mode == _metricsPush,
+		},
+		logCtx: &polarislog.ContextLogger{},
 	}
 	reporter.logCtx.Init()
 	require.NoError(t, reporter.initServiceCallGroups())
@@ -299,6 +303,140 @@ func TestV2PushRetriesSameBatch(t *testing.T) {
 	assert.Equal(t, requests[0].headers.Get(v2HeaderBatchID), requests[1].headers.Get(v2HeaderBatchID))
 	assert.Equal(t, requests[0].headers.Get(v2HeaderCompletedMinute), requests[1].headers.Get(v2HeaderCompletedMinute))
 	assert.Equal(t, requests[0].body, requests[1].body)
+}
+
+type v2BatchKey struct {
+	sdkContextID string
+	instanceType string
+	batchID      string
+}
+
+type v2BatchRecord struct {
+	minute int64
+	body   []byte
+}
+
+// v2BatchSemanticsReceiver 模拟满足 v2 契约的 Polaris Pushgateway：
+// 批次按 SDKContextID、实例类型和批次号幂等，不同批次按完成分钟累加。
+type v2BatchSemanticsReceiver struct {
+	mutex     sync.Mutex
+	batches   map[v2BatchKey]v2BatchRecord
+	order     []v2BatchKey
+	loseFirst bool
+	conflicts int
+}
+
+func (r *v2BatchSemanticsReceiver) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	body, _ := io.ReadAll(request.Body)
+	instanceType := strings.TrimPrefix(request.URL.Path, v2PushPathPrefix)
+	minute, minuteErr := strconv.ParseInt(request.Header.Get(v2HeaderCompletedMinute), 10, 64)
+	key := v2BatchKey{
+		sdkContextID: request.Header.Get(v2HeaderSDKContextID),
+		instanceType: instanceType,
+		batchID:      request.Header.Get(v2HeaderBatchID),
+	}
+	status := http.StatusAccepted
+	if instanceType == request.URL.Path || request.Header.Get(v2HeaderVersion) != "2" ||
+		key.sdkContextID == "" || key.batchID == "" || minuteErr != nil {
+		status = http.StatusBadRequest
+	} else {
+		r.mutex.Lock()
+		if r.batches == nil {
+			r.batches = make(map[v2BatchKey]v2BatchRecord)
+		}
+		if existing, ok := r.batches[key]; ok {
+			if existing.minute != minute || !bytes.Equal(existing.body, body) {
+				r.conflicts++
+				status = http.StatusConflict
+			}
+		} else {
+			r.batches[key] = v2BatchRecord{minute: minute, body: body}
+			r.order = append(r.order, key)
+			if r.loseFirst {
+				r.loseFirst = false
+				status = http.StatusInternalServerError
+			}
+		}
+		r.mutex.Unlock()
+	}
+	writer.WriteHeader(status)
+}
+
+func TestV2PushContractSupportsCrossSDKMinutesAndOutOfOrderRetry(t *testing.T) {
+	ctx := context.Background()
+	minute1 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	minute2 := minute1.Add(time.Minute)
+	receiver := &v2BatchSemanticsReceiver{loseFirst: true}
+	server := httptest.NewServer(receiver)
+	t.Cleanup(server.Close)
+
+	reporterA := newV2Reporter(t, _metricsPush)
+	managerA := newV2PushManager(reporterA, "sdk-a")
+	managerA.setAddress(server.URL)
+	reporterB := newV2Reporter(t, _metricsPush)
+	managerB := newV2PushManager(reporterB, "sdk-b")
+	managerB.setAddress(server.URL)
+
+	require.NoError(t, reporterA.ReportStat(model.ServiceStat,
+		newV2Call("search-mcp", model.InstanceTypeMCP, "search", model.RetSuccess, 0, 200,
+			10*time.Millisecond, minute1)))
+	managerA.seal()
+	retryAt := managerA.sendDue(ctx, model.InstanceTypeMCP, time.Now())
+	require.False(t, retryAt.IsZero(), "接收端已落盘但响应丢失时 SDK 应保留批次")
+
+	require.NoError(t, reporterB.ReportStat(model.ServiceStat,
+		newV2Call("search-mcp", model.InstanceTypeMCP, "search", model.RetSuccess, 0, 200,
+			20*time.Millisecond, minute1)))
+	managerB.seal()
+	require.True(t, managerB.sendDue(ctx, model.InstanceTypeMCP, time.Now()).IsZero())
+
+	// 同一 SDK 在同一分钟产生第二个批次，并同时产生下一分钟批次。
+	require.NoError(t, reporterA.ReportStat(model.ServiceStat,
+		newV2Call("search-mcp", model.InstanceTypeMCP, "search", model.RetSuccess, 0, 200,
+			30*time.Millisecond, minute1)))
+	require.NoError(t, reporterA.ReportStat(model.ServiceStat,
+		newV2Call("search-mcp", model.InstanceTypeMCP, "search", model.RetSuccess, 0, 200,
+			40*time.Millisecond, minute2)))
+	managerA.seal()
+	require.True(t, managerA.sendDue(ctx, model.InstanceTypeMCP, retryAt).IsZero())
+
+	receiver.mutex.Lock()
+	require.Len(t, receiver.batches, 4, "跨 SDK、跨分钟和同分钟多批次都应独立保留")
+	require.Zero(t, receiver.conflicts)
+	totals := make(map[string]float64, 3)
+	for _, key := range receiver.order {
+		record := receiver.batches[key]
+		for _, sample := range parseV2Body(t, record.body)[statcommon.MetricsNameUpstreamRequestTotal] {
+			bucket := fmt.Sprintf("%s/%d", key.sdkContextID, record.minute)
+			totals[bucket] += sample.value
+		}
+	}
+	firstKey := receiver.order[0]
+	first := receiver.batches[firstKey]
+	receiver.mutex.Unlock()
+
+	assert.Equal(t, map[string]float64{
+		fmt.Sprintf("sdk-a/%d", minute1.Unix()): 2,
+		fmt.Sprintf("sdk-a/%d", minute2.Unix()): 1,
+		fmt.Sprintf("sdk-b/%d", minute1.Unix()): 1,
+	}, totals, "乱序重试不得覆盖新窗口或重复累计旧批次")
+
+	request, err := http.NewRequest(http.MethodPut,
+		server.URL+v2PushPathPrefix+firstKey.instanceType, bytes.NewReader([]byte("changed")))
+	require.NoError(t, err)
+	request.Header.Set(v2HeaderVersion, "2")
+	request.Header.Set(v2HeaderSDKContextID, firstKey.sdkContextID)
+	request.Header.Set(v2HeaderBatchID, firstKey.batchID)
+	request.Header.Set(v2HeaderCompletedMinute, strconv.FormatInt(first.minute, 10))
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	assert.Equal(t, http.StatusConflict, response.StatusCode)
+
+	receiver.mutex.Lock()
+	defer receiver.mutex.Unlock()
+	assert.Equal(t, 1, receiver.conflicts)
+	assert.Equal(t, first.body, receiver.batches[firstKey].body, "冲突批次不得覆盖已接收内容")
 }
 
 func TestV2PushHonorsCanceledContext(t *testing.T) {
@@ -644,6 +782,11 @@ func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
 func TestConfigVerifyReportVersion(t *testing.T) {
 	require.NoError(t, (&Config{ReportVersion: 1}).Verify())
 	require.NoError(t, (&Config{ReportVersion: 2}).Verify())
+	require.ErrorContains(t, (&Config{Type: _metricsPush, ReportVersion: 2}).Verify(),
+		"pushGatewayBatchSemantics")
+	require.NoError(t, (&Config{
+		Type: _metricsPush, ReportVersion: 2, PushGatewayBatchSemantics: true,
+	}).Verify())
 	require.Error(t, (&Config{ReportVersion: 3}).Verify())
 	require.Error(t, (&Config{Interval: -time.Second}).Verify())
 }

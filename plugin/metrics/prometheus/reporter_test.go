@@ -40,13 +40,13 @@ import (
 const testCalleeMethod = "tools/call"
 
 const (
-	testSDKContextID        = "sdk-1"
-	testPushGateway         = "http://pushgateway.test"
-	testLegacyPushPath      = "/metrics/job/polaris-client/instance/" + testSDKContextID
-	testMCPPushPath         = "/metrics/job/polaris-client/callee_instance_type/mcp"
-	testLegacyMCPPushPath   = testLegacyPushPath + "/callee_instance_type/mcp"
-	testAgentPushPath       = "/metrics/job/polaris-client/callee_instance_type/agent"
-	testLegacyAgentPushPath = testLegacyPushPath + "/callee_instance_type/agent"
+	testSDKContextID      = "sdk-1"
+	testPushGateway       = "http://pushgateway.test"
+	testLegacyPushPath    = "/metrics/job/polaris-client/instance/" + testSDKContextID
+	testMCPPushPath       = "/metrics/job/polaris-client/callee_instance_type/mcp"
+	testLegacyMCPPushPath = testLegacyPushPath + "/callee_instance_type/mcp"
+	testAgentPushPath     = "/metrics/job/polaris-client/callee_instance_type/agent"
+	testLegacyA2APushPath = testLegacyPushPath + "/callee_instance_type/a2a"
 )
 
 // testInstance 只实现服务调用标签需要的实例方法，其余方法由内嵌接口兜底。
@@ -192,7 +192,7 @@ func TestServiceCallMetricsSplitByCalleeTool(t *testing.T) {
 		{"mcp search", "search-mcp", string(model.InstanceTypeMCP), "search", 2, 2, 20, 30},
 		{"mcp lookup", "search-mcp", string(model.InstanceTypeMCP), "lookup", 1, 1, 50, 50},
 		{"other service same tool", "other-mcp", string(model.InstanceTypeMCP), "search", 1, 1, 70, 70},
-		{"agent empty tool", "agent-svc", string(model.InstanceTypeAgent), "", 1, 1, 90, 90},
+		{"a2a empty tool", "agent-svc", string(model.InstanceTypeA2A), "", 1, 1, 90, 90},
 		{"microservice empty tool", "order-svc", string(model.InstanceTypeMicroservice), "", 1, 1, 110, 110},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -228,7 +228,7 @@ func TestServiceCallGroupsIsolateInstanceTypes(t *testing.T) {
 		service      string
 	}{
 		{"mcp", model.InstanceTypeMCP, "search-mcp"},
-		{"agent", model.InstanceTypeAgent, "agent-svc"},
+		{"a2a", model.InstanceTypeA2A, "agent-svc"},
 		{"microservice", model.InstanceTypeMicroservice, "order-svc"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -281,7 +281,7 @@ func (c *fakePushClient) Do(req *http.Request) (*http.Response, error) {
 
 // Grouping labels may appear in either order in the Prometheus client URL.
 func canonicalLegacyTestPath(path string) string {
-	for _, typ := range []string{"mcp", "agent"} {
+	for _, typ := range []string{"mcp", "a2a"} {
 		prefix := "/metrics/job/polaris-client/callee_instance_type/" + typ
 		prefix += "/instance/"
 		if strings.HasPrefix(path, prefix) {
@@ -367,7 +367,7 @@ func TestPushByInstanceTypeGrouping(t *testing.T) {
 	}
 	require.Contains(t, byPath, testLegacyPushPath)
 	require.Contains(t, byPath, testLegacyMCPPushPath)
-	require.Contains(t, byPath, testLegacyAgentPushPath)
+	require.Contains(t, byPath, testLegacyA2APushPath)
 
 	mcpBody := string(byPath[testLegacyMCPPushPath].body)
 	assert.Contains(t, mcpBody, "search-mcp")
@@ -375,7 +375,7 @@ func TestPushByInstanceTypeGrouping(t *testing.T) {
 	assert.NotContains(t, mcpBody, "order-svc")
 	assert.NotContains(t, mcpBody, statcommon.CalleeInstanceType)
 
-	agentBody := string(byPath[testLegacyAgentPushPath].body)
+	agentBody := string(byPath[testLegacyA2APushPath].body)
 	assert.Contains(t, agentBody, "agent-svc")
 	assert.NotContains(t, agentBody, "search-mcp")
 	assert.NotContains(t, agentBody, "order-svc")
@@ -411,7 +411,8 @@ func TestPushWithoutInstanceTypeGrouping(t *testing.T) {
 	assert.Contains(t, body, statcommon.CalleeInstanceType)
 }
 
-// TestPushByInstanceTypePartialFailure 验证单个类型推送失败时只有它保持 pending，下一周期只重推它。
+// TestPushByInstanceTypePartialFailure 验证单个类型推送失败时只有它保持 pending，
+// 其他分组仍按窗口变化推送，包括首次空闲归零。
 func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	reporter := newServiceCallReporter(t)
 	reportAllTypes(reporter)
@@ -419,7 +420,7 @@ func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	action := newPushAction(t, reporter, client, true)
 	require.Error(t, action.push(context.Background()))
 	assert.Equal(t, 1, client.countByPath(testLegacyPushPath))
-	assert.Equal(t, 1, client.countByPath(testLegacyAgentPushPath))
+	assert.Equal(t, 1, client.countByPath(testLegacyA2APushPath))
 	assert.Equal(t, 1, client.countByPath(testLegacyMCPPushPath))
 	assert.False(t, findTypePusher(t, action, model.InstanceTypeMicroservice).pending)
 	assert.False(t, findTypePusher(t, action, model.InstanceTypeA2A).pending)
@@ -431,13 +432,14 @@ func TestPushByInstanceTypePartialFailure(t *testing.T) {
 	report(reporter, newSuccessCall("order-svc", model.InstanceTypeMicroservice, "", time.Millisecond))
 	require.Error(t, action.push(context.Background()))
 	assert.Equal(t, 2, client.countByPath(testLegacyPushPath))
-	assert.Equal(t, 1, client.countByPath(testLegacyAgentPushPath))
+	assert.Equal(t, 2, client.countByPath(testLegacyA2APushPath))
 	assert.Equal(t, 2, client.countByPath(testLegacyMCPPushPath))
 
 	delete(client.status, testLegacyMCPPushPath)
 	require.NoError(t, action.push(context.Background()))
 	assert.Equal(t, 3, client.countByPath(testLegacyMCPPushPath))
-	assert.Equal(t, 2, client.countByPath(testLegacyPushPath))
+	assert.Equal(t, 3, client.countByPath(testLegacyPushPath))
+	assert.Equal(t, 2, client.countByPath(testLegacyA2APushPath))
 }
 
 // TestPushSkipsEmptyGroups 验证没有样本的分组不产生空推送，revision 同样推进。
@@ -453,6 +455,30 @@ func TestPushSkipsEmptyGroups(t *testing.T) {
 	assert.Equal(t, testLegacyPushPath, requests[0].path)
 	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeMCP).insCollector.GetCurrentRevision())
 	assert.Equal(t, int64(1), reporter.serviceCallGroupFor(model.InstanceTypeA2A).insCollector.GetCurrentRevision())
+}
+
+// TestPushByInstanceTypeSyncsIdleAndDeletion 验证已发布分组在首次空闲时归零，
+// 连续空闲不重复推送，序列删除时再同步一次，从未有样本的分组仍然跳过。
+func TestPushByInstanceTypeSyncsIdleAndDeletion(t *testing.T) {
+	reporter := newServiceCallReporter(t)
+	report(reporter, newSuccessCall("search-mcp", model.InstanceTypeMCP, "search", 10*time.Millisecond))
+	client := &fakePushClient{}
+	action := newPushAction(t, reporter, client, true)
+
+	require.NoError(t, action.push(context.Background()))
+	require.NoError(t, action.push(context.Background()))
+	require.NoError(t, action.push(context.Background()))
+	require.NoError(t, action.push(context.Background()))
+
+	requests := client.snapshot()
+	require.Len(t, requests, 3)
+	for _, request := range requests {
+		assert.Equal(t, testLegacyMCPPushPath, request.path)
+	}
+	total := statcommon.MetricsNameUpstreamRequestTotal
+	assert.Equal(t, float64(1), legacyPushValues(t, requests[0].body)[total])
+	assert.Equal(t, float64(0), legacyPushValues(t, requests[1].body)[total])
+	assert.Empty(t, legacyPushValues(t, requests[2].body), "序列删除后的 PUT 不应携带旧指标")
 }
 
 func TestPushByInstanceTypeReportsEachWindow(t *testing.T) {
@@ -537,11 +563,16 @@ func TestLegacySplitPushSealsAllGroupsBeforeSending(t *testing.T) {
 	require.NoError(t, action.push(context.Background()))
 
 	requests := client.snapshot()
-	require.Len(t, requests, 4)
-	for _, request := range []pushRequest{requests[1], requests[3]} {
+	require.Len(t, requests, 6)
+	for _, request := range []pushRequest{requests[1], requests[4]} {
 		assert.Equal(t, testLegacyMCPPushPath, request.path)
 		assert.Equal(t, float64(1), legacyPushValues(t, request.body)[statcommon.MetricsNameUpstreamRequestTotal])
 	}
+	total := statcommon.MetricsNameUpstreamRequestTotal
+	assert.Equal(t, testLegacyPushPath, requests[3].path)
+	assert.Equal(t, float64(0), legacyPushValues(t, requests[3].body)[total])
+	assert.Equal(t, testLegacyA2APushPath, requests[5].path)
+	assert.Equal(t, float64(0), legacyPushValues(t, requests[5].body)[total])
 }
 
 func legacyPushValues(t *testing.T, body []byte) map[string]float64 {

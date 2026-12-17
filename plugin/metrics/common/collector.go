@@ -124,6 +124,15 @@ func (src *StatInfoRevisionCollector) GetCurrentRevision() int64 {
 // PublishAndAdvance takes a snapshot, opens the next window, and publishes the snapshot.
 // It reports whether the published revision had new samples.
 func (src *StatInfoRevisionCollector) PublishAndAdvance(metricVecCaches map[string]*prometheus.GaugeVec) bool {
+	hasData, _ := src.PublishAndAdvanceWithChange(metricVecCaches)
+	return hasData
+}
+
+// PublishAndAdvanceWithChange takes a snapshot, opens the next window, and publishes the snapshot.
+// hasData reports whether the revision had new samples. changed reports whether the published
+// state differs from the previous window: new samples, the first idle zeroing, or series deletion.
+func (src *StatInfoRevisionCollector) PublishAndAdvanceWithChange(
+	metricVecCaches map[string]*prometheus.GaugeVec) (hasData, changed bool) {
 	src.mutex.Lock()
 	revision := src.IncRevision() - 1
 	values := src.CollectValues()
@@ -135,7 +144,7 @@ func (src *StatInfoRevisionCollector) PublishAndAdvance(metricVecCaches map[stri
 	src.mutex.Unlock()
 	// Collection replaces metrics from older revisions, so these values can
 	// be published without holding the collection lock.
-	return publishStatValues(metricVecCaches, values, revision, nil)
+	return publishStatValuesWithChange(metricVecCaches, values, revision, nil)
 }
 
 func (src *StatInfoRevisionCollector) CollectStatInfo(info interface{}, metricLabels map[string]string,
@@ -192,6 +201,12 @@ func PutDataFromContainerInOrder(metricVecCaches map[string]*prometheus.GaugeVec
 
 func publishStatValues(metricVecCaches map[string]*prometheus.GaugeVec, values []StatMetric,
 	currentRevision int64, removeExpired func(int64)) (hasData bool) {
+	hasData, _ = publishStatValuesWithChange(metricVecCaches, values, currentRevision, removeExpired)
+	return hasData
+}
+
+func publishStatValuesWithChange(metricVecCaches map[string]*prometheus.GaugeVec, values []StatMetric,
+	currentRevision int64, removeExpired func(int64)) (hasData, changed bool) {
 	for _, metricValue := range values {
 		vec, ok := metricVecCaches[metricValue.MetricName()]
 		if !ok {
@@ -205,6 +220,7 @@ func publishStatValues(metricVecCaches map[string]*prometheus.GaugeVec, values [
 				if removeExpired != nil {
 					removeExpired(rs.GetSignature())
 				}
+				changed = true
 				continue
 			}
 			stale = revision < currentRevision
@@ -215,10 +231,14 @@ func publishStatValues(metricVecCaches map[string]*prometheus.GaugeVec, values [
 		}
 		if stale {
 			gauge.Set(0)
+			if rs, ok := metricValue.(*StatRevisionMetric); ok && rs.GetRevision() == currentRevision-1 {
+				changed = true
+			}
 			continue
 		}
 		gauge.Set(metricValue.GetValue())
 		hasData = true
+		changed = true
 	}
-	return hasData
+	return hasData, changed
 }

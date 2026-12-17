@@ -114,7 +114,7 @@ var (
 		CalleeInstanceType: func(args interface{}) string {
 			val := args.(*model.ServiceCallResult)
 			if typed, ok := interface{}(val).(model.InstanceTypeGauge); ok {
-				return string(model.NormalizeInstanceType(typed.GetInstanceType()))
+				return string(model.NormalizeLegacyInstanceType(typed.GetInstanceType()))
 			}
 			return string(model.InstanceTypeMicroservice)
 		},

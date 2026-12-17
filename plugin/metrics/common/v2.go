@@ -121,6 +121,7 @@ func (c *V2Collector) Observe(result *model.ServiceCallResult, labels map[string
 	if result == nil {
 		return
 	}
+	partition, labels = normalizeV2Observation(result, labels, partition)
 	key := v2WindowKey(partition, labels)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -156,6 +157,18 @@ func (c *V2Collector) Observe(result *model.ServiceCallResult, labels map[string
 	}
 	group.DurationCount++
 	group.SumNS += ns
+}
+
+func normalizeV2Observation(result *model.ServiceCallResult, labels map[string]string,
+	partition V2Partition) (V2Partition, map[string]string) {
+	instanceType := model.InstanceType(partition.InstanceType)
+	if instanceType == "" {
+		instanceType = result.GetInstanceType()
+	}
+	partition.InstanceType = string(model.NormalizeInstanceType(instanceType))
+	normalized := copyLabels(labels)
+	normalized[CalleeInstanceType] = partition.InstanceType
+	return partition, normalized
 }
 
 // Seal 取走当前所有窗口并重置，返回顺序稳定的结果。

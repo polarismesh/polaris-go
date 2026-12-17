@@ -42,11 +42,34 @@ func TestNormalizeInstanceType(t *testing.T) {
 	}
 }
 
+func TestNormalizeLegacyInstanceType(t *testing.T) {
+	tests := []struct {
+		input    InstanceType
+		expected InstanceType
+	}{
+		{"", InstanceTypeMicroservice},
+		{InstanceTypeMicroservice, InstanceTypeMicroservice},
+		{InstanceTypeMCP, InstanceTypeMCP},
+		{" MCP ", InstanceTypeMCP},
+		{InstanceTypeAgent, InstanceTypeA2A},
+		{InstanceTypeA2A, InstanceTypeA2A},
+		{" A2A ", InstanceTypeA2A},
+		{" Agent ", InstanceTypeA2A},
+		{"unbounded-value", InstanceTypeMicroservice},
+	}
+	for _, test := range tests {
+		assert.Equal(t, test.expected, NormalizeLegacyInstanceType(test.input), "input=%q", test.input)
+	}
+}
+
 func TestServiceCallResultInstanceType(t *testing.T) {
 	result := &ServiceCallResult{}
 	assert.Equal(t, InstanceTypeMicroservice, result.GetInstanceType())
 	result.SetInstanceType(InstanceTypeMCP)
 	assert.Equal(t, InstanceTypeMCP, result.GetInstanceType())
+	result.SetInstanceType(InstanceTypeA2A)
+	assert.Equal(t, InstanceTypeAgent, result.GetInstanceType())
+	assert.Equal(t, InstanceTypeA2A, NormalizeLegacyInstanceType(result.GetInstanceType()))
 	result.InstanceType = "caller-controlled"
 	assert.Equal(t, InstanceTypeMicroservice, result.GetInstanceType())
 }

@@ -28,20 +28,33 @@ const (
 	InstanceTypeMicroservice InstanceType = "microservice"
 	// InstanceTypeMCP 是 MCP Server 实例。
 	InstanceTypeMCP InstanceType = "mcp"
-	// InstanceTypeAgent 是 A2A Agent 实例，指标维度取值为 agent。
+	// InstanceTypeAgent 是 A2A Agent 实例，v2 指标维度取值为 agent。
 	InstanceTypeAgent InstanceType = "agent"
-	// InstanceTypeA2A 是 InstanceTypeAgent 的兼容别名，保留给已有调用方。
-	InstanceTypeA2A = InstanceTypeAgent
+	// InstanceTypeA2A 是 A2A Agent 实例的 v1 指标维度取值。
+	InstanceTypeA2A InstanceType = "a2a"
 )
 
-// NormalizeInstanceType 将任意输入收敛到有限指标维度，零值和未知值均视为 microservice。
+// NormalizeInstanceType 将任意输入收敛到 v2 指标维度，零值和未知值均视为 microservice。
 // a2a 与 agent 都归一化为 agent。
 func NormalizeInstanceType(value InstanceType) InstanceType {
 	switch InstanceType(strings.ToLower(strings.TrimSpace(string(value)))) {
 	case InstanceTypeMCP:
 		return InstanceTypeMCP
-	case InstanceTypeAgent, "a2a":
+	case InstanceTypeAgent, InstanceTypeA2A:
 		return InstanceTypeAgent
+	default:
+		return InstanceTypeMicroservice
+	}
+}
+
+// NormalizeLegacyInstanceType 将任意输入收敛到 v1 指标和审计维度。
+// agent 与 a2a 都保留为 a2a，避免 reportVersion 1 的既有序列发生标签迁移。
+func NormalizeLegacyInstanceType(value InstanceType) InstanceType {
+	switch InstanceType(strings.ToLower(strings.TrimSpace(string(value)))) {
+	case InstanceTypeMCP:
+		return InstanceTypeMCP
+	case InstanceTypeAgent, InstanceTypeA2A:
+		return InstanceTypeA2A
 	default:
 		return InstanceTypeMicroservice
 	}
