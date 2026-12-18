@@ -18,12 +18,21 @@ package utils
 import (
 	"fmt"
 
+	"github.com/modern-go/reflect2"
+
 	"github.com/polarismesh/polaris-go/pkg/model"
 )
 
 // GetAddressByInstance 根据model.Instance得到address(ip:port格式)
 func GetAddressByInstance(ins model.Instance) string {
-	return fmt.Sprintf("%s:%d", ins.GetHost(), ins.GetPort())
+	if ins == nil || reflect2.IsNil(ins) {
+		return ""
+	}
+	host, port := ins.GetHost(), ins.GetPort()
+	if host == "" || port == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", host, port)
 }
 
 // ConvertPackageConf 将配置的发送接收package转化为[]byte

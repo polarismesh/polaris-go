@@ -94,7 +94,7 @@ func buildAuditEntry(val *model.ServiceCallResult, clientIP, clientID string, no
 		entry.CalleeID = inst.GetId()
 	}
 	if typed, ok := interface{}(val).(model.InstanceTypeGauge); ok {
-		entry.CalleeInstanceType = string(model.NormalizeInstanceType(typed.GetInstanceType()))
+		entry.CalleeInstanceType = string(model.NormalizeLegacyInstanceType(typed.GetInstanceType()))
 	} else {
 		entry.CalleeInstanceType = string(model.InstanceTypeMicroservice)
 	}

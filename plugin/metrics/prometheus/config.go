@@ -16,7 +16,9 @@
 package prometheus
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/polarismesh/polaris-go/pkg/plugin"
@@ -42,15 +44,41 @@ type Config struct {
 	PortStr  string        `yaml:"metricPort"`
 	port     int           `yaml:"-"`
 	Interval time.Duration `yaml:"interval"`
-	Address  string        `yaml:"address"`
+	// Address is the Pushgateway HTTP(S) base URL, optionally including a proxy path, or host:port.
+	Address string `yaml:"address"`
 	// pushgateway 服务发现配置：仅 push 模式 + address 为空时生效，
 	// 通过 Polaris 服务发现懒解析地址。
 	PushGatewayNamespace string `yaml:"pushGatewayNamespace"`
 	PushGatewayService   string `yaml:"pushGatewayService"`
+	// PushByInstanceType 在 v1 中为 MCP 和 Agent 同时使用 callee_instance_type
+	// 和 instance（SDKContextID）作为分组标签。普通微服务、限流和熔断只按
+	// instance 分组。默认关闭。
+	PushByInstanceType bool `yaml:"pushByInstanceType"`
+	// PushGatewayBatchSemantics 确认接收端实现 v2 批次语义：按
+	// (SDKContextID, callee_instance_type, batch_id) 幂等，并按完成分钟累加。
+	// reportVersion 2 的 push 模式必须显式开启；标准 Pushgateway 的 PUT 会覆盖同分组，不满足该契约。
+	PushGatewayBatchSemantics bool `yaml:"pushGatewayBatchSemantics"`
+	// ReportVersion 指标口径版本，缺省 1。2 表示 v2 七项服务调用指标：
+	// 总耗时、4xx/5xx 和最小耗时，按窗口封存，不为空闲序列补 0。
+	ReportVersion int `yaml:"reportVersion"`
 }
 
 // Verify verify config
 func (c *Config) Verify() error {
+	if c.ReportVersion != 0 && c.ReportVersion != 1 && c.ReportVersion != 2 {
+		return fmt.Errorf("prometheus reportVersion must be 1 or 2, got %d", c.ReportVersion)
+	}
+	if c.Interval < 0 {
+		return fmt.Errorf("prometheus interval must be positive, got %s", c.Interval)
+	}
+	if c.Type == _metricsPush && c.ReportVersion == 2 && !c.PushGatewayBatchSemantics {
+		return fmt.Errorf("prometheus reportVersion 2 push mode requires pushGatewayBatchSemantics=true " +
+			"for a Polaris Pushgateway with idempotent batch support")
+	}
+	if c.Type == _metricsPush && strings.TrimSpace(c.Address) != "" {
+		_, err := parsePushGatewayAddress(c.Address)
+		return err
+	}
 	return nil
 }
 
@@ -73,5 +101,8 @@ func (c *Config) SetDefault() {
 	}
 	if c.PushGatewayService == "" {
 		c.PushGatewayService = defaultPushGatewayService
+	}
+	if c.ReportVersion == 0 {
+		c.ReportVersion = 1
 	}
 }

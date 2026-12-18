@@ -793,6 +793,12 @@ type ServiceCallResult struct {
 	Timestamp time.Time
 	// InstanceType 是被调实例的受限类型维度；零值表示 microservice。
 	InstanceType InstanceType
+	// ToolName 是被调 MCP Tool 的名称，可选；非 MCP 调用使用零值。
+	ToolName string
+	// HTTPStatus 是本次逻辑调用实际收到的 HTTP 状态码，可选；0 表示未知或没有收到响应。
+	HTTPStatus int
+	// CompletedAt 是本次逻辑调用的完成时间，可选；零值表示未填。
+	CompletedAt time.Time
 }
 
 // RateLimitGauge Rate Limit Gauge
@@ -1021,6 +1027,54 @@ func (s *ServiceCallResult) GetInstanceType() InstanceType {
 func (s *ServiceCallResult) SetInstanceType(instanceType InstanceType) *ServiceCallResult {
 	if s != nil {
 		s.InstanceType = NormalizeInstanceType(instanceType)
+	}
+	return s
+}
+
+// GetToolName 返回被调 MCP Tool 的名称；字段未设置或接收者为 nil 时返回空串。
+func (s *ServiceCallResult) GetToolName() string {
+	if s == nil {
+		return ""
+	}
+	return s.ToolName
+}
+
+// SetToolName 设置被调 MCP Tool 的名称，按原值保存；nil 接收者返回 nil。
+func (s *ServiceCallResult) SetToolName(toolName string) *ServiceCallResult {
+	if s != nil {
+		s.ToolName = toolName
+	}
+	return s
+}
+
+// GetHTTPStatus 返回本次逻辑调用实际收到的 HTTP 状态码；接收者为 nil 时返回 0。
+func (s *ServiceCallResult) GetHTTPStatus() int {
+	if s == nil {
+		return 0
+	}
+	return s.HTTPStatus
+}
+
+// SetHTTPStatus 设置本次逻辑调用实际收到的 HTTP 状态码，nil 接收者返回 nil。
+func (s *ServiceCallResult) SetHTTPStatus(status int) *ServiceCallResult {
+	if s != nil {
+		s.HTTPStatus = status
+	}
+	return s
+}
+
+// GetCompletedAt 返回本次逻辑调用的完成时间；接收者为 nil 时返回零值。
+func (s *ServiceCallResult) GetCompletedAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	return s.CompletedAt
+}
+
+// SetCompletedAt 设置本次逻辑调用的完成时间，nil 接收者返回 nil。
+func (s *ServiceCallResult) SetCompletedAt(completedAt time.Time) *ServiceCallResult {
+	if s != nil {
+		s.CompletedAt = completedAt
 	}
 	return s
 }

@@ -18,8 +18,17 @@
   `ConsumerAPI.GetServiceContract`，并提供可选的 Provider 上报开关。
 - **MCP metadata**：新增无状态 MCP metadata helper，支持
   `mcp-streamable-http`、`mcp-sse` 和 `mcp-stdio` 校验。
-- **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`，Prometheus 和审计
-  指标增加 `callee_instance_type=microservice|mcp|a2a` 维度。
+- **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`。`reportVersion: 1`
+  的 Prometheus 指标和审计继续输出 `callee_instance_type=microservice|mcp|a2a`；
+  公开的 `NormalizeInstanceType`、`SetInstanceType` 和 `GetInstanceType` 保留
+  `a2a` / `agent` 各自语义；`reportVersion: 2` 仅在指标边界将 A2A 统一归一为 `agent`。
+- **MCP / Agent v2 调用指标**：`ServiceCallResult` 新增可选 `ToolName`、
+  `HTTPStatus` 和 `CompletedAt`。Prometheus `reportVersion: 2` 导出七项调用指标，
+  其中 `upstream_rq_timeout` 为总耗时，耗时保留小数毫秒；Push 按实例类型和 UTC
+  完成分钟封存固定批次，携带版本、SDKContextID、批次号和完成分钟请求头并原批次重试。
+  v2 Push 必须显式配置 `pushGatewayBatchSemantics: true`，仅用于按
+  `(SDKContextID, callee_instance_type, batch_id)` 幂等并按完成分钟累加的 Polaris
+  Pushgateway；标准 Pushgateway 的 PUT 覆盖语义不满足该契约。
 - **示例**：新增 AI Registry Agent、MCP 和 Skill 示例及真实服务端 E2E 脚本。
 
 ### 维护

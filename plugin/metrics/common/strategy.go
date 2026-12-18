@@ -31,6 +31,7 @@ var (
 		CalleeService,
 		CalleeSubset,
 		CalleeMethod,
+		CalleeTool,
 		CalleeInstance,
 		CalleeInstanceType,
 		CalleeRetCode,

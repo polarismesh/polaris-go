@@ -54,6 +54,7 @@ const (
 	CalleeInstanceType = "callee_instance_type"
 	CalleeRetCode      = "callee_result_code"
 	CalleeMethod       = "callee_method"
+	CalleeTool         = "callee_tool"
 	CalleeResult       = "callee_result"
 	CallerNamespace    = "caller_namespace"
 	CallerService      = "caller_service"
@@ -68,6 +69,12 @@ const (
 	MetricsNameUpstreamRequestTimeout    = "upstream_rq_timeout"
 	MetricsNameUpstreamRequestMaxTimeout = "upstream_rq_max_timeout"
 	MetricsNameUpstreamRequestDelay      = "upstream_rq_delay"
+	// MetricsNameUpstreamRequest4xx 实际 HTTP 状态为 400 至 499 的调用数.
+	MetricsNameUpstreamRequest4xx = "upstream_rq_4xx"
+	// MetricsNameUpstreamRequest5xx 实际 HTTP 状态为 500 至 599 的调用数.
+	MetricsNameUpstreamRequest5xx = "upstream_rq_5xx"
+	// MetricsNameUpstreamRequestMinTimeout 同一组逻辑调用耗时的最小值.
+	MetricsNameUpstreamRequestMinTimeout = "upstream_rq_min_timeout"
 
 	// 限流相关指标信息.
 	MetricsNameRateLimitRequestTotal = "ratelimit_rq_total"
@@ -83,6 +90,16 @@ const (
 )
 
 type LabelValueSupplier func(val interface{}) string
+
+// NormalizeV2InstanceType 将公开模型类型收敛到 v2 指标维度。
+// a2a 与 agent 都映射为 agent，其他公开类型保持归一化结果。
+func NormalizeV2InstanceType(value model.InstanceType) model.InstanceType {
+	normalized := model.NormalizeInstanceType(value)
+	if normalized == model.InstanceTypeA2A {
+		return model.InstanceTypeAgent
+	}
+	return normalized
+}
 
 var (
 	// InstanceGaugeLabelOrder 实例监控指标的label顺序
@@ -107,7 +124,7 @@ var (
 		CalleeInstanceType: func(args interface{}) string {
 			val := args.(*model.ServiceCallResult)
 			if typed, ok := interface{}(val).(model.InstanceTypeGauge); ok {
-				return string(model.NormalizeInstanceType(typed.GetInstanceType()))
+				return string(model.NormalizeLegacyInstanceType(typed.GetInstanceType()))
 			}
 			return string(model.InstanceTypeMicroservice)
 		},
@@ -121,6 +138,10 @@ var (
 		CalleeMethod: func(args interface{}) string {
 			val := args.(*model.ServiceCallResult)
 			return val.GetMethod()
+		},
+		CalleeTool: func(args interface{}) string {
+			val := args.(*model.ServiceCallResult)
+			return val.GetToolName()
 		},
 		CalleeResult: func(args interface{}) string {
 			val := args.(*model.ServiceCallResult)

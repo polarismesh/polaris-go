@@ -32,6 +32,7 @@ import (
 	apimodel "github.com/polarismesh/specification/source/go/api/v1/model"
 	"github.com/polarismesh/specification/source/go/api/v1/service_manage"
 	"github.com/polarismesh/specification/source/go/api/v1/traffic_manage"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/polarismesh/polaris-go/pkg/algorithm/rand"
@@ -673,13 +674,15 @@ func (n *namingServer) Discover(server service_manage.PolarisGRPC_DiscoverServer
 		}
 
 		var svc = req.Service
+		n.rwMutex.RLock()
 		for i := range n.services {
 			item := n.services[i]
 			if item.GetNamespace().GetValue() == req.Service.GetNamespace().GetValue() && item.GetName().GetValue() == req.Service.GetName().GetValue() {
-				svc = item
+				svc = proto.Clone(item).(*service_manage.Service)
 				break
 			}
 		}
+		n.rwMutex.RUnlock()
 		revision, _ = CompositeComputeRevision([]string{revision, svc.GetRevision().GetValue()})
 		svc.Revision = wrapperspb.String(revision)
 
