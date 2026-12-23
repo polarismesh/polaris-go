@@ -64,7 +64,6 @@ func newV2Reporter(t *testing.T, mode string) *PrometheusReporter {
 		clientIP:                "127.0.0.1",
 		cfg: &Config{
 			Type: mode, ReportVersion: 2,
-			PushGatewayBatchSemantics: mode == _metricsPush,
 		},
 		logCtx: &polarislog.ContextLogger{},
 	}
@@ -802,11 +801,7 @@ func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
 func TestConfigVerifyReportVersion(t *testing.T) {
 	require.NoError(t, (&Config{ReportVersion: 1}).Verify())
 	require.NoError(t, (&Config{ReportVersion: 2}).Verify())
-	require.ErrorContains(t, (&Config{Type: _metricsPush, ReportVersion: 2}).Verify(),
-		"pushGatewayBatchSemantics")
-	require.NoError(t, (&Config{
-		Type: _metricsPush, ReportVersion: 2, PushGatewayBatchSemantics: true,
-	}).Verify())
+	require.NoError(t, (&Config{Type: _metricsPush, ReportVersion: 2}).Verify())
 	require.Error(t, (&Config{ReportVersion: 3}).Verify())
 	require.Error(t, (&Config{Interval: -time.Second}).Verify())
 }

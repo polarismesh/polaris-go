@@ -135,11 +135,6 @@ global:
         #类型:bool
         #默认值:false
         pushByInstanceType: false
-        #描述: 确认 Pushgateway 支持 v2 批次语义
-        #类型:bool
-        #默认值:false
-        #reportVersion=2 且 type=push 时必须为 true；标准 Pushgateway 的 PUT 会覆盖同分组，不满足该契约
-        pushGatewayBatchSemantics: false
         # #描述: 设置 pushgateway 的地址, 仅 type == push 时生效
         # #类型:string
         # #默认 ${global.serverConnector.addresses[0]}:9091

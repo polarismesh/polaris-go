@@ -25,10 +25,8 @@
 - **MCP / Agent v2 调用指标**：`ServiceCallResult` 新增可选 `ToolName`、
   `HTTPStatus` 和 `CompletedAt`。Prometheus `reportVersion: 2` 导出七项调用指标，
   其中 `upstream_rq_timeout` 为总耗时，耗时保留小数毫秒；Push 按实例类型和 UTC
-  完成分钟封存固定批次，携带版本、SDKContextID、批次号和完成分钟请求头并原批次重试。
-  v2 Push 必须显式配置 `pushGatewayBatchSemantics: true`，仅用于按
-  `(SDKContextID, callee_instance_type, batch_id)` 幂等并按完成分钟累加的 Polaris
-  Pushgateway；标准 Pushgateway 的 PUT 覆盖语义不满足该契约。
+  完成分钟封存固定批次，携带版本、SDKContextID、批次号和完成分钟请求头，
+  接收端返回 HTTP 200/202 即视为接收成功并重试未确认的原批次。
 - **示例**：新增 AI Registry Agent、MCP 和 Skill 示例及真实服务端 E2E 脚本。
 
 ### 修复

@@ -60,8 +60,7 @@ type v2PushBatch struct {
 }
 
 // v2PushManager 负责 v2 批次封存、按类型排队、发送和原批次重试。
-// 接收端必须按 (SDKContextID, 实例类型, batch_id) 幂等，并按完成分钟累加；
-// Config.PushGatewayBatchSemantics 用于显式确认该 Polaris Pushgateway 契约。
+// 批次携带 SDKContextID、批次号和完成分钟头；接收端返回 HTTP 200/202 即接受。
 type v2PushManager struct {
 	reporter     *PrometheusReporter
 	sdkContextID string
