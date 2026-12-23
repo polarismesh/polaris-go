@@ -16,7 +16,6 @@
 package inmemory
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -46,6 +45,8 @@ import (
 const (
 	name               = "inmemory"
 	emptyReplaceHolder = "<empty>"
+	// agentCatalogBackupMaxAge bounds persisted Agent catalogs written by other connector scopes.
+	agentCatalogBackupMaxAge = 7 * 24 * time.Hour
 )
 
 // 注意：emptyInstance、emptyRule、emptyRuleInNetworkError 已迁移为 LocalCache 的实例字段，
@@ -57,7 +58,6 @@ var (
 )
 
 var _ localregistry.AgentDiscoveryCache = (*LocalCache)(nil)
-var _ localregistry.AgentDiscoveryCacheReader = (*LocalCache)(nil)
 
 // LocalCache 基于内存的本地缓存策略
 type LocalCache struct {
@@ -74,13 +74,13 @@ type LocalCache struct {
 	persistDir             string
 	persistTasks           *sync.Map
 	persistTaskChan        chan struct{}
+	persistFlushMu         sync.Mutex
 	cachePersistHandler    *lrplug.CachePersistHandler
 	eventToCacheHandlers   map[model.EventType]CacheHandlers
 	// 系统服务集合，用于比对本地缓存
-	serverServicesSet map[model.ServiceKey]clusterAndInterval
-	// 全局配置
-	globalConfig config.Configuration
-	globalCtx    sdk.ValueContext
+	serverServicesSet   map[model.ServiceKey]clusterAndInterval
+	agentDiscoveryScope string
+	globalCtx           sdk.ValueContext
 	// 插件工厂
 	plugins plugin.Supplier
 	// 主流程engine
@@ -129,6 +129,8 @@ func (g *LocalCache) Destroy() error {
 	if err != nil {
 		return err
 	}
+	// Drain accepted backup writes before the context goes away.
+	g.flushPersistTasks()
 	return nil
 }
 
@@ -147,12 +149,13 @@ func (g *LocalCache) buildServerServiceSet(clsTypeToConfig map[config.ClusterTyp
 func (g *LocalCache) Init(ctx *plugin.InitContext) error {
 	g.RunContext = common.NewRunContext()
 	g.PluginBase = plugin.NewPluginBase(ctx)
-	protocol := ctx.Config.GetGlobal().GetServerConnector().GetProtocol()
+	connectorConfig := ctx.Config.GetGlobal().GetServerConnector()
+	protocol := connectorConfig.GetProtocol()
 	connectorPlugin, err := ctx.Plugins.GetPlugin(common.TypeServerConnector, protocol)
 	if err != nil {
 		return err
 	}
-	g.globalConfig = ctx.Config
+	g.agentDiscoveryScope = agentdiscovery.CacheScope(connectorConfig.GetToken(), protocol, connectorConfig.GetAddresses())
 	g.logCtx = ctx.ValueCtx.GetContextLogger()
 	// 使用上下文 logger 初始化空占位对象
 	g.emptyInstance = pb.NewServiceInstancesInProto(nil, nil, nil, nil, g.logCtx.GetBaseLogger())
@@ -182,8 +185,7 @@ func (g *LocalCache) Init(ctx *plugin.InitContext) error {
 	g.eventToCacheHandlers[model.EventLane] = g.newLaneCacheHandler()
 	// 批量服务
 	g.eventToCacheHandlers[model.EventServices] = g.newServicesHandler()
-	// AI Agent 服务目录
-	g.eventToCacheHandlers[model.EventAgentServices] = g.newAgentServicesHandler()
+	g.eventToCacheHandlers[model.EventAgentServices] = g.agentServicesHandlers()
 	g.cacheFromPersistAvailableInterval = ctx.Config.GetConsumer().GetLocalCache().GetPersistAvailableInterval()
 	g.cachePersistHandler, err = lrplug.NewCachePersistHandler(
 		g.persistEnable,
@@ -286,11 +288,7 @@ func (g *LocalCache) deleteService(svcKey *model.ServiceEventKey, oldValue inter
 	_ = g.connector.DeRegisterServiceHandler(svcKey)
 	g.serviceMap.Delete(*svcKey)
 	if g.persistEnable {
-		svcCacheFile := lrplug.ServiceEventKeyToFileName(*svcKey)
-		g.persistTasks.Store(svcCacheFile, &persistTask{
-			op:       deleteCache,
-			protoMsg: nil,
-		})
+		g.queuePersistTask(lrplug.ServiceEventKeyToFileName(*svcKey), &persistTask{op: deleteCache})
 	}
 }
 
@@ -481,7 +479,7 @@ func (g *LocalCache) loadRemoteValue(svcKey *model.ServiceEventKey, handler Cach
 	}
 
 	var actualSvcObject *CacheObject
-	value, ok := g.serviceMap.Load(svcKey)
+	value, ok := g.serviceMap.Load(*svcKey)
 	if !ok {
 		svcObject := NewCacheObject(handler, g, svcKey)
 		actualValue, _ := g.serviceMap.LoadOrStore(*svcKey, svcObject)
@@ -519,7 +517,11 @@ func (g *LocalCache) loadRemoteValue(svcKey *model.ServiceEventKey, handler Cach
 	g.logCtx.GetBaseLogger().Infof("%s, finish register event handler for %s, err %v", g.GetSDKContextID(), svcKey, err)
 	if err != nil {
 		// 出错了，这时候要清理自己，并通知已经注册的成员
-		actualSvcObject.MakeInValid(err.(model.SDKError))
+		sdkErr, ok := err.(model.SDKError)
+		if !ok {
+			sdkErr = model.NewSDKError(model.ErrCodePluginError, err, "failed to register service handler")
+		}
+		actualSvcObject.MakeInValid(sdkErr)
 		handler.OnEventDeleted(svcKey, actualSvcObject.LoadValue(false))
 		return nil, err
 	}
@@ -762,39 +764,13 @@ func (g *LocalCache) newServicesHandler() CacheHandlers {
 	}
 }
 
-// 创建 AI Agent 服务目录缓存回调
-func (g *LocalCache) newAgentServicesHandler() CacheHandlers {
-	return CacheHandlers{
-		CompareMessage:      g.compareResource,
-		MessageToCacheValue: g.messageToAgentServices,
-		OnEventDeleted:      g.deleteAgentServices,
-	}
-}
-
-// 删除 AI Agent 服务目录缓存，不涉及连接器监听注册。
-func (g *LocalCache) deleteAgentServices(svcKey *model.ServiceEventKey, _ interface{}) {
-	g.serviceMap.Delete(*svcKey)
-	if !g.persistEnable {
-		return
-	}
-	cacheFile := lrplug.ServiceEventKeyToFileName(*svcKey)
-	g.persistTasks.Store(cacheFile, &persistTask{
-		op:       deleteCache,
-		protoMsg: nil,
-	})
-}
-
 // 删除服务信息，包括从注销监听和删除本地缓存信息
 func (g *LocalCache) deleteRule(svcKey *model.ServiceEventKey, oldValue interface{}) {
 	g.logCtx.GetBaseLogger().Infof("%s, deregister %s", g.GetSDKContextID(), svcKey)
 	_ = g.connector.DeRegisterServiceHandler(svcKey)
 	g.serviceMap.Delete(*svcKey)
 	if g.persistEnable {
-		cacheFile := lrplug.ServiceEventKeyToFileName(*svcKey)
-		g.persistTasks.Store(cacheFile, &persistTask{
-			op:       deleteCache,
-			protoMsg: nil,
-		})
+		g.queuePersistTask(lrplug.ServiceEventKeyToFileName(*svcKey), &persistTask{op: deleteCache})
 	}
 }
 
@@ -856,20 +832,6 @@ func (g *LocalCache) messageToServices(cachedValue interface{}, value proto.Mess
 	return mc
 }
 
-// messageToAgentServices 将已校验的 Agent 目录响应转换为独立缓存值。
-func (g *LocalCache) messageToAgentServices(
-	_ interface{}, value proto.Message, _ local.ServiceLocalValue, cacheLoaded bool,
-) model.RegistryValue {
-	respInProto := value.(*apiservice.DiscoverResponse)
-	cacheValue := pb.NewAgentServicesProto(respInProto, g.logCtx.GetBaseLogger())
-	if cacheLoaded {
-		atomic.StoreInt32(&cacheValue.CacheLoaded, 1)
-	}
-	g.logCtx.GetBaseLogger().Debugf(
-		"messageToAgentServices: services=%v, revision=%s", respInProto.Services, cacheValue.GetRevision())
-	return cacheValue
-}
-
 // LoadServiceRouteRule 非阻塞发起配置加载
 func (g *LocalCache) LoadServiceRouteRule(key *model.ServiceKey) (*common.Notifier, error) {
 	return g.LoadServiceRule(&model.ServiceEventKey{
@@ -912,77 +874,70 @@ func (g *LocalCache) LoadServices(key *model.ServiceKey) (*common.Notifier, erro
 	})
 }
 
-// UpdateAgentServices 将已校验的 Agent 目录响应写入 eventToCacheHandlers。
-// scope 用于隔离按有效凭证和后端配置获取的目录结果。
-func (g *LocalCache) UpdateAgentServices(
-	namespace, scope string, response *apiservice.DiscoverResponse,
-) error {
-	if g == nil || g.IsDestroyed() {
-		return model.NewSDKError(model.ErrCodeInvalidStateError, nil,
-			"Agent discovery cache has been destroyed")
-	}
-	if response == nil {
-		return model.NewSDKError(model.ErrCodeAPIInvalidArgument, nil,
-			"Agent discovery cache response can not be nil")
-	}
-	handler, ok := g.eventToCacheHandlers[model.EventAgentServices]
-	if !ok {
-		return model.NewSDKError(model.ErrCodeAgentDiscoveryUnsupported, nil,
-			"LocalCache does not support Agent discovery caching")
-	}
-	key := model.ServiceEventKey{
-		ServiceKey: model.ServiceKey{Namespace: namespace, Service: scope},
+func (g *LocalCache) agentServicesKey(namespace string) model.ServiceEventKey {
+	return model.ServiceEventKey{
+		ServiceKey: model.ServiceKey{Namespace: namespace, Service: g.agentDiscoveryScope},
 		Type:       model.EventAgentServices,
 	}
-	candidate := NewCacheObject(handler, g, &key)
-	actual, _ := g.serviceMap.LoadOrStore(key, candidate)
-	cacheObject := actual.(*CacheObject)
-	// 查询成功即表示该目录仍在使用，即使 revision 未变化也要刷新访问时间。
-	cacheObject.RefreshLastVisitTime()
-	cacheObject.OnServiceUpdate(&serverconnector.ServiceEvent{
-		ServiceEventKey: key,
-		Value:           response,
-	})
-	return nil
 }
 
-// GetAgentServices 返回当前 SDK 配置和调用凭证对应的 Agent 目录快照副本。
-func (g *LocalCache) GetAgentServices(
-	ctx context.Context, namespace string,
-) (*model.DiscoverAgentServicesResponse, bool) {
-	if g == nil || g.IsDestroyed() || namespace == "" || g.globalConfig == nil {
-		return nil, false
+// LoadAgentServices registers the catalog on the connector's background discovery stream.
+func (g *LocalCache) LoadAgentServices(namespace string) (*common.Notifier, error) {
+	key := g.agentServicesKey(namespace)
+	return g.loadRemoteValue(&key, g.eventToCacheHandlers[model.EventAgentServices])
+}
+
+func (g *LocalCache) agentServicesHandlers() CacheHandlers {
+	return CacheHandlers{OnEventDeleted: g.deleteAgentServices}
+}
+
+// deleteAgentServices removes an expired catalog together with its background task and backup file.
+func (g *LocalCache) deleteAgentServices(svcKey *model.ServiceEventKey, _ interface{}) {
+	g.logCtx.GetBaseLogger().Infof("%s, deregister %s", g.GetSDKContextID(), svcKey)
+	if value, ok := g.serviceMap.Load(*svcKey); ok {
+		if cacheObject, ok := value.(*CacheObject); ok {
+			cacheObject.evictAgentServices()
+		}
 	}
-	connector := g.globalConfig.GetGlobal().GetServerConnector()
-	if connector == nil {
-		return nil, false
+	_ = g.connector.DeRegisterServiceHandler(svcKey)
+	g.serviceMap.Delete(*svcKey)
+	if g.persistEnable {
+		g.queuePersistTask(lrplug.ServiceEventKeyToFileName(*svcKey), &persistTask{op: deleteCache})
 	}
-	scope := agentdiscovery.CacheScope(
-		ctx, connector.GetToken(), connector.GetProtocol(), connector.GetAddresses())
-	key := model.ServiceEventKey{
-		ServiceKey: model.ServiceKey{Namespace: namespace, Service: scope},
-		Type:       model.EventAgentServices,
+}
+
+// GetAgentServices returns the current catalog or the error from its initial load or revocation.
+func (g *LocalCache) GetAgentServices(namespace string) (*model.DiscoverAgentServicesResponse, error) {
+	if g.IsDestroyed() {
+		return nil, model.NewSDKError(model.ErrCodeInvalidStateError, nil, "Agent discovery cache has been destroyed")
 	}
-	value, ok := g.serviceMap.Load(key)
+	value, ok := g.serviceMap.Load(g.agentServicesKey(namespace))
 	if !ok {
-		return nil, false
+		return nil, nil
 	}
-	cacheObject, ok := value.(*CacheObject)
-	if !ok {
-		return nil, false
+	cacheObject := value.(*CacheObject)
+	state := cacheObject.agentServices.Load()
+	if state == nil {
+		return nil, nil
 	}
-	cachedValue := cacheObject.LoadValue(true)
-	if reflect2.IsNil(cachedValue) {
-		return nil, false
-	}
-	agentServices, ok := cachedValue.(*pb.AgentServicesProto)
-	if !ok || !agentServices.IsInitialized() {
-		return nil, false
+	cacheObject.RefreshLastVisitTime()
+	if state.err != nil {
+		return nil, state.err
 	}
 	return &model.DiscoverAgentServicesResponse{
-		CatalogRevision: agentServices.GetRevision(),
-		Services:        agentServices.GetServices(),
-	}, true
+		CatalogRevision: state.catalog.GetRevision(),
+		Services:        state.catalog.GetServices(),
+	}, nil
+}
+
+// IsAgentServicesRemoteUpdated reports whether the catalog was updated or confirmed by the server in this context.
+func (g *LocalCache) IsAgentServicesRemoteUpdated(namespace string) bool {
+	value, ok := g.serviceMap.Load(g.agentServicesKey(namespace))
+	if !ok {
+		return false
+	}
+	state := value.(*CacheObject).agentServices.Load()
+	return state != nil && !state.cacheLoaded
 }
 
 // LoadServiceNearByRouteRule 非阻塞发起配置加载
@@ -1018,8 +973,8 @@ func (g *LocalCache) loadCacheFromFiles() {
 	timeNow := time.Now()
 	persistedServices := g.cachePersistHandler.LoadPersistedServices()
 	for svcKey, message := range persistedServices {
-		if !g.persistEnable && svcKey.Type == model.EventAgentServices {
-			// Agent 目录读取接口不经过 startUseFileCache 开关，关闭持久化时不得暴露磁盘快照。
+		if svcKey.Type == model.EventAgentServices {
+			g.restoreAgentCatalog(svcKey, message, timeNow)
 			continue
 		}
 		newSvcKey := &model.ServiceEventKey{
@@ -1038,8 +993,49 @@ func (g *LocalCache) loadCacheFromFiles() {
 	}
 }
 
+// restoreAgentCatalog restores one persisted Agent catalog snapshot of the current connector scope.
+// Backups of other scopes are unusable here and are only aged out so rotated credentials do not grow the directory.
+func (g *LocalCache) restoreAgentCatalog(svcKey model.ServiceEventKey, message lrplug.CacheFileInfo, now time.Time) {
+	if !g.persistEnable {
+		return
+	}
+	fileName := lrplug.ServiceEventKeyToFileName(svcKey)
+	if svcKey.Service != g.agentDiscoveryScope {
+		if message.FileInfo != nil && now.Sub(message.FileInfo.ModTime()) >= agentCatalogBackupMaxAge {
+			g.logCtx.GetBaseLogger().Infof("remove stale Agent catalog backup %s", fileName)
+			g.cachePersistHandler.DeleteCacheFromFile(fileName)
+		}
+		return
+	}
+	response, ok := message.Msg.(*apiservice.DiscoverResponse)
+	if !ok {
+		g.logCtx.GetBaseLogger().Warnf("skip invalid Agent catalog backup %s: unexpected message %T", fileName, message.Msg)
+		return
+	}
+	catalog, err := pb.ParseAgentServicesBackup(svcKey.Namespace, svcKey.Service, response, g.logCtx.GetCacheLogger())
+	if err != nil {
+		g.logCtx.GetBaseLogger().Warnf("skip invalid Agent catalog backup %s: %v", fileName, err)
+		return
+	}
+	newSvcKey := &model.ServiceEventKey{
+		ServiceKey: svcKey.ServiceKey,
+		Type:       svcKey.Type,
+	}
+	cacheObject := NewCacheObject(g.eventToCacheHandlers[model.EventAgentServices], g, newSvcKey)
+	cacheObject.restoreAgentServices(catalog)
+	g.serviceMap.Store(*newSvcKey, cacheObject)
+	g.logCtx.GetBaseLogger().Infof(
+		"Agent catalog restored from disk backup, namespace: %s, scope: %s, revision: %s, services: %d",
+		svcKey.Namespace, svcKey.Service, catalog.GetRevision(), len(catalog.GetServices()))
+}
+
 // 补充ServiceEventHandler的特殊字段
 func (g *LocalCache) enhanceServiceEventHandler(svcEventHandler *serverconnector.ServiceEventHandler) {
+	if svcEventHandler.Type == model.EventAgentServices {
+		svcEventHandler.TargetCluster = config.DiscoverCluster
+		svcEventHandler.RefreshInterval = 2 * time.Second
+		return
+	}
 	if clsType, ok := g.serverServicesSet[svcEventHandler.ServiceKey]; ok {
 		svcEventHandler.RefreshInterval = clsType.interval
 		if clsType.clsType == config.DiscoverCluster {
@@ -1086,8 +1082,7 @@ func (g *LocalCache) eliminateExpiredCache() {
 			currentTime := g.globalCtx.Now().UnixNano()
 			g.serviceMap.Range(func(k, v interface{}) bool {
 				svcEvKey := k.(model.ServiceEventKey)
-				if !g.persistEnable && svcEvKey.Type != model.EventAgentServices {
-					// 关闭持久化时保持其他缓存类型原有的不淘汰行为。
+				if !g.persistEnable {
 					return true
 				}
 				cacheObjectValue := v.(*CacheObject)
@@ -1121,30 +1116,53 @@ func (g *LocalCache) eliminateExpiredCache() {
 				return true
 			})
 		case <-fileTaskChan:
-			g.persistTasks.Range(func(k, v interface{}) bool {
-				g.persistTasks.Delete(k)
-				cacheFile := k.(string)
-				task := v.(*persistTask)
-				if addCache == task.op {
-					g.cachePersistHandler.SaveMessageToFile(cacheFile, task.protoMsg)
-				} else {
-					g.cachePersistHandler.DeleteCacheFromFile(cacheFile)
-				}
-				return true
-			})
+			g.flushPersistTasks()
+		case <-g.persistTaskChan:
+			g.flushPersistTasks()
 		}
 	}
+}
+
+// flushPersistTasks writes every queued backup. The mutex keeps the background
+// writer and Destroy from writing the same backup file at the same time.
+func (g *LocalCache) flushPersistTasks() {
+	if !g.persistEnable {
+		return
+	}
+	g.persistFlushMu.Lock()
+	defer g.persistFlushMu.Unlock()
+	g.persistTasks.Range(func(k, v interface{}) bool {
+		if _, loaded := g.persistTasks.LoadAndDelete(k); !loaded {
+			return true
+		}
+		cacheFile := k.(string)
+		task := v.(*persistTask)
+		if addCache == task.op {
+			g.cachePersistHandler.SaveMessageToFile(cacheFile, task.protoMsg)
+		} else {
+			g.cachePersistHandler.DeleteCacheFromFile(cacheFile)
+		}
+		return true
+	})
 }
 
 // PersistMessage 对PB缓存进行持久化
 func (g *LocalCache) PersistMessage(file string, message proto.Message) error {
 	if g.persistEnable {
-		g.persistTasks.Store(file, &persistTask{
+		g.queuePersistTask(file, &persistTask{
 			op:       addCache,
 			protoMsg: message,
 		})
 	}
 	return nil
+}
+
+func (g *LocalCache) queuePersistTask(file string, task *persistTask) {
+	g.persistTasks.Store(file, task)
+	select {
+	case g.persistTaskChan <- struct{}{}:
+	default:
+	}
 }
 
 // LoadPersistedMessage 从文件中加载PB缓存

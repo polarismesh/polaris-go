@@ -146,9 +146,9 @@ func ValidateMessage(eventKey *model.ServiceEventKey, message interface{}) error
 				eventKey.Namespace, svc.GetNamespace().GetValue())
 			return discoverErr
 		}
-		if svc.GetName().GetValue() != eventKey.Service {
-			discoverErr.Message = fmt.Sprintf("namespace not match, expect %s, found %s",
-				eventKey.Namespace, svc.GetNamespace().GetValue())
+		if eventKey.Type != model.EventAgentServices && svc.GetName().GetValue() != eventKey.Service {
+			discoverErr.Message = fmt.Sprintf("service name not match, expect %s, found %s",
+				eventKey.Service, svc.GetName().GetValue())
 			return discoverErr
 		}
 		if eventType != eventKey.Type {

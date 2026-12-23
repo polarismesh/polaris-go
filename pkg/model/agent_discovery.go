@@ -22,9 +22,10 @@ import (
 
 type agentDiscoveryTokenKey struct{}
 
-// WithAgentDiscoveryToken 为本次 Agent 目录查询设置调用方凭证。
-// token 来自可信调用入口。不要同时在 outgoing metadata 中设置 x-polaris-token。
-// 未设置调用方凭证时，连接器使用其配置的 token。
+// WithAgentDiscoveryToken marks a context as carrying a per-call Agent discovery token.
+//
+// Deprecated: Configure global.serverConnector.token on the SDKContext.
+// DiscoverAgentServices rejects a context carrying a per-call token.
 func WithAgentDiscoveryToken(ctx context.Context, token string) context.Context {
 	return context.WithValue(ctx, agentDiscoveryTokenKey{}, token)
 }

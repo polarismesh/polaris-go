@@ -14,6 +14,7 @@
 |---------|---------|---------|
 | **quickstart** | 快速入门示例 | 基础的服务提供者(provider)和消费者(consumer)示例，以及K8s部署示例 |
 | **ai-registry** | AI Registry 集成示例 | AI Agent、MCP、Skill 的注册、发现、下载、Service Contract 及真实服务端 E2E 验证 |
+| **[agent-discovery-cache](agent-discovery-cache/README-zh.md)** | Agent 服务目录缓存 | 本地和云端验证 Agent 服务列表新增、删除和清空 |
 | **configuration** | 配置管理示例 | 配置的增删改查(crud)、加密配置(encrypt)、配置回退(fallback)、配置分组(group)、普通配置(normal) |
 | **circuitbreaker** | 熔断器示例 | 被调用方(callee)、实例级熔断(instance)、接口级熔断(interface)、服务级熔断(service) |
 | **ratelimit** | 限流示例 | 限流消费者(consumer)和多个限流提供者(provider-a/provider-b)示例 |

@@ -16,11 +16,14 @@
 package inmemory
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/golang/protobuf/proto"
 	"github.com/modern-go/reflect2"
+	apimodel "github.com/polarismesh/specification/source/go/api/v1/model"
+	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 
 	"github.com/polarismesh/polaris-go/pkg/clock"
 	"github.com/polarismesh/polaris-go/pkg/model"
@@ -117,6 +120,7 @@ type CacheObject struct {
 	// 最后一次访问的时间，初始化时为加入轮询队列的时间
 	lastVisitTime   int64
 	value           atomic.Value
+	agentServices   atomic.Pointer[agentServicesState]
 	serviceValueKey *model.ServiceEventKey
 	Handler         CacheHandlers
 	registry        *LocalCache
@@ -136,6 +140,10 @@ type CacheObject struct {
 	cachePersistentAvailable uint32
 	// 是否为远程服务端出现错误无法获取数据
 	hasRemoteError uint32
+	// agentUpdateMu serializes catalog publication with eviction so a late refresh cannot re-create a removed backup.
+	agentUpdateMu sync.Mutex
+	// agentEvicted marks a catalog that was removed from the cache.
+	agentEvicted uint32
 }
 
 // NewCacheObject 创建缓存对象
@@ -262,6 +270,10 @@ func (s *CacheObject) notifyEventHandlers(eventObject *common.ServiceEventObject
 
 // OnServiceUpdate 服务远程实例更新事件到来后的回调操作
 func (s *CacheObject) OnServiceUpdate(event *serverconnector.ServiceEvent) {
+	if s.serviceValueKey.Type == model.EventAgentServices {
+		s.updateAgentServices(event)
+		return
+	}
 	err, svcEventKey := event.Error, &event.ServiceEventKey
 	// 更新标记为，表示该对象已经经过远程更新
 	atomic.StoreUint32(&s.hasRemoteUpdated, 1)
@@ -303,8 +315,94 @@ func (s *CacheObject) OnServiceUpdate(event *serverconnector.ServiceEvent) {
 	s.notifier.Notify(err)
 }
 
+// agentServicesState publishes the catalog and authorization result together.
+type agentServicesState struct {
+	catalog *pb.AgentServicesProto
+	err     model.SDKError
+	// cacheLoaded marks a snapshot restored from the persisted backup that the
+	// server has neither confirmed nor replaced in this context yet.
+	cacheLoaded bool
+}
+
+// restoreAgentServices installs a catalog restored from the persisted backup. The
+// snapshot stays usable only until the server confirms or replaces it in this context.
+func (s *CacheObject) restoreAgentServices(catalog *pb.AgentServicesProto) {
+	s.agentServices.Store(&agentServicesState{catalog: catalog, cacheLoaded: true})
+}
+
+// evictAgentServices stops a removed catalog from publishing or persisting late refresh results.
+func (s *CacheObject) evictAgentServices() {
+	s.agentUpdateMu.Lock()
+	atomic.StoreUint32(&s.agentEvicted, 1)
+	s.agentUpdateMu.Unlock()
+}
+
+func (s *CacheObject) persistAgentServices(catalog *pb.AgentServicesProto) {
+	if !s.registry.persistEnable || catalog == nil {
+		return
+	}
+	fileName := lrplug.ServiceEventKeyToFileName(*s.serviceValueKey)
+	response := pb.BuildAgentServicesResponse(s.serviceValueKey.Service, catalog)
+	if err := s.registry.PersistMessage(fileName, response); err != nil {
+		s.registry.logCtx.GetCacheLogger().Warnf("fail to persist Agent catalog backup %s: %v", fileName, err)
+	}
+}
+
+func (s *CacheObject) updateAgentServices(event *serverconnector.ServiceEvent) {
+	s.agentUpdateMu.Lock()
+	defer s.agentUpdateMu.Unlock()
+	if atomic.LoadUint32(&s.agentEvicted) > 0 {
+		return
+	}
+	current := s.agentServices.Load()
+	waitingFirstResult := current == nil || current.cacheLoaded
+	var catalog *pb.AgentServicesProto
+	err := event.Error
+	if err == nil {
+		response, _ := event.Value.(*apiservice.DiscoverResponse)
+		if response.GetCode().GetValue() == uint32(apimodel.Code_DataNoChange) && current != nil && current.catalog != nil {
+			if validateErr := pb.ValidateMessage(s.serviceValueKey, response); validateErr == nil {
+				if current.cacheLoaded {
+					s.agentServices.Store(&agentServicesState{
+						catalog: current.catalog, err: current.err, cacheLoaded: false,
+					})
+					s.notifier.Notify(nil)
+				}
+				return
+			}
+			err = model.NewSDKError(model.ErrCodeInvalidResponse, nil, "Agent discovery received DataNoChange for the wrong catalog")
+		} else {
+			catalog, err = pb.ParseAgentServices(s.serviceValueKey.Namespace, response, s.registry.logCtx.GetCacheLogger())
+		}
+	}
+	if err != nil {
+		s.registry.logCtx.GetCacheLogger().Warnf("Agent catalog update failed for namespace %q: %v", s.serviceValueKey.Namespace, err)
+		if err.ErrorCode() != model.ErrCodeUnauthorized && current != nil &&
+			(current.catalog != nil || current.err != nil && current.err.ErrorCode() == model.ErrCodeUnauthorized) {
+			if current.cacheLoaded {
+				// Wake callers waiting on the restored snapshot so they can fall back to it now.
+				s.notifier.Notify(err)
+			}
+			return
+		}
+	}
+	s.agentServices.Store(&agentServicesState{catalog: catalog, err: err})
+	if err == nil {
+		s.persistAgentServices(catalog)
+	}
+	if waitingFirstResult {
+		s.notifier.Notify(err)
+	}
+}
+
 // GetRevision 获取服务对象的版本号
 func (s *CacheObject) GetRevision() string {
+	if s.serviceValueKey.Type == model.EventAgentServices {
+		if state := s.agentServices.Load(); state != nil && state.catalog != nil {
+			return state.catalog.GetRevision()
+		}
+		return ""
+	}
 	value := s.LoadValue(false)
 	if nil == value {
 		return ""

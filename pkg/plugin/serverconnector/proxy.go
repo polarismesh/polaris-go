@@ -16,7 +16,6 @@
 package serverconnector
 
 import (
-	"context"
 	"time"
 
 	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
@@ -102,18 +101,6 @@ func (p *Proxy) GetServiceContract(
 			"server connector does not support Service Contract")
 	}
 	return connector.GetServiceContract(req, timeout)
-}
-
-// DiscoverAgent proxy AgentDiscoveryConnector DiscoverAgent。
-func (p *Proxy) DiscoverAgent(
-	ctx context.Context, req *apiservice.DiscoverRequest,
-) (*apiservice.DiscoverResponse, error) {
-	connector, ok := p.ServerConnector.(AgentDiscoveryConnector)
-	if !ok {
-		return nil, model.NewSDKError(model.ErrCodeAgentDiscoveryUnsupported, nil,
-			"server connector does not support Agent discovery")
-	}
-	return connector.DiscoverAgent(ctx, req)
 }
 
 // init 注册proxy

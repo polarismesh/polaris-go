@@ -70,7 +70,6 @@ const (
 	OpKeyUpdateConfigFile           = "UpdateConfigFile"
 	OpKeyPublishConfigFile          = "PublishConfigFile"
 	OpKeyServiceContract            = "ServiceContract"
-	OpKeyAgentDiscovery             = "AgentDiscovery"
 	OpKeyGetConfigGroup             = "GetConfigGroup"
 	OpkeyUpsertAndPublishConfigFile = "UpsertAndPublishConfigFile"
 )
