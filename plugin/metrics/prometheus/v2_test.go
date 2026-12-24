@@ -808,6 +808,7 @@ func TestConfigVerifyReportVersion(t *testing.T) {
 }
 
 func TestLegacyBatchSemanticsKeyIsIgnored(t *testing.T) {
+	// Keep this YAML free of ${...}: LoadConfiguration expands environment variables.
 	cfg, err := polarisconfig.LoadConfiguration([]byte(`
 global:
   api:
@@ -831,6 +832,8 @@ global:
 	assert.Equal(t, _metricsPush, prom.Type)
 	assert.Equal(t, 2, prom.ReportVersion)
 	assert.Equal(t, "http://127.0.0.1:9091", prom.Address)
+	assert.False(t, prom.PushByInstanceType, "legacy pushGatewayBatchSemantics must not enable v1 split push")
+	assert.Equal(t, defaultPushGatewayNamespace, prom.PushGatewayNamespace)
 }
 
 func TestVerifyPushGatewayAddress(t *testing.T) {
