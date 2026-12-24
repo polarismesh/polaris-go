@@ -72,6 +72,8 @@ skillAPI := api.NewSkillAPIByContext(ctx)
 - `reportVersion: 2` 且 `type: push` 时，MCP 和 Agent 分别推送到
   `/metrics/job/polaris-client/callee_instance_type/{mcp,agent}`，请求携带版本、
   SDKContextID、批次号和 UTC 完成分钟；接收端返回 HTTP 200/202 即视为接收成功。
+  v2 路径只按 `callee_instance_type` 分组，不带 `instance=<SDKContextID>`；标准
+  Pushgateway 的 PUT 会整组覆盖，多实例隔离、持久化和去重必须由网关侧实现。
 
 完整调用流程见 [main.go](main.go)，真实服务端用例和清理边界见 [test.md](test.md)。
 

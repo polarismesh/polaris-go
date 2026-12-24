@@ -61,6 +61,7 @@ type v2PushBatch struct {
 
 // v2PushManager 负责 v2 批次封存、按类型排队、发送和原批次重试。
 // 批次携带 SDKContextID、批次号和完成分钟头；接收端返回 HTTP 200/202 即接受。
+// v2 路径只按实例类型分组，不包含 instance/SDKContextID，多实例隔离由网关侧负责。
 type v2PushManager struct {
 	reporter     *PrometheusReporter
 	sdkContextID string

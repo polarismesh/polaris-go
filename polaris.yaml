@@ -131,6 +131,8 @@ global:
         #范围:1|2
         #2 导出七项指标、v2 总耗时和按类型/完成分钟封存的 Push 批次
         reportVersion: 1
+        #v2 Push 路径只按 callee_instance_type 分组，不带 instance/SDKContextID；
+        #标准 Pushgateway 的 PUT 会整组覆盖，多实例隔离、持久化和去重由网关侧负责
         #描述: v1 Push 是否按被调实例类型拆分路径
         #类型:bool
         #默认值:false
