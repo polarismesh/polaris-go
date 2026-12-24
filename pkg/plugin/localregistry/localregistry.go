@@ -16,12 +16,10 @@
 package localregistry
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
 	"github.com/golang/protobuf/proto"
-	apiservice "github.com/polarismesh/specification/source/go/api/v1/service_manage"
 
 	"github.com/polarismesh/polaris-go/pkg/model"
 	"github.com/polarismesh/polaris-go/pkg/plugin"
@@ -112,16 +110,17 @@ type LocalRegistry interface {
 }
 
 // AgentDiscoveryCache 是 LocalRegistry 的可选 Agent 目录缓存能力。
-// 自定义 LocalRegistry 插件无需实现该接口，AgentDiscoveryAPI 会继续直接返回服务端结果。
 type AgentDiscoveryCache interface {
-	// UpdateAgentServices 将已校验的 Agent 目录响应写入本地缓存。
-	UpdateAgentServices(namespace, scope string, response *apiservice.DiscoverResponse) error
-}
-
-// AgentDiscoveryCacheReader 是 LocalRegistry 的可选 Agent 目录读取能力。
-type AgentDiscoveryCacheReader interface {
-	// GetAgentServices 返回当前 SDK 配置和调用凭证对应的目录快照副本。
-	GetAgentServices(ctx context.Context, namespace string) (*model.DiscoverAgentServicesResponse, bool)
+	// GetAgentServices returns a snapshot copy, a discovery error, or nil, nil before the first update.
+	// A snapshot restored from the persisted backup is returned as well until this context rejects it.
+	GetAgentServices(namespace string) (*model.DiscoverAgentServicesResponse, error)
+	// LoadAgentServices starts background refresh and returns the first-update notifier.
+	LoadAgentServices(namespace string) (*common.Notifier, error)
+	// IsAgentServicesRemoteUpdated reports whether the catalog was updated or confirmed by the
+	// server in this context. It is false for a snapshot only restored from the disk backup.
+	IsAgentServicesRemoteUpdated(namespace string) bool
+	// Done is closed when the cache is destroyed.
+	Done() <-chan struct{}
 }
 
 // AgentDiscoveryCacheProvider 由 LocalRegistry 代理实现，用于查询真实插件的可选缓存能力。

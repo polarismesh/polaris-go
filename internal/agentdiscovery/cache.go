@@ -16,37 +16,18 @@
 package agentdiscovery
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"hash"
 	"sort"
 	"strconv"
-
-	"github.com/polarismesh/polaris-go/pkg/model"
 )
 
-const (
-	connectorCacheScopePrefix = "connector-sha256-"
-	tokenCacheScopePrefix     = "token-sha256-"
-)
-
-// CacheScope returns a stable cache scope for the effective credential and backend.
-// Per-call credentials override the connector credential. The scope hashes the
-// credential, protocol and normalized backend addresses so raw tokens never enter
-// cache keys or persisted file names.
-func CacheScope(ctx context.Context, connectorToken, protocol string, addresses []string) string {
-	token, perCall := model.AgentDiscoveryTokenFromContext(ctx)
-	prefix := connectorCacheScopePrefix
-	if !perCall {
-		token = connectorToken
-	} else {
-		prefix = tokenCacheScopePrefix
-	}
-
+// CacheScope identifies the directory for this connector configuration without exposing its token.
+func CacheScope(connectorToken, protocol string, addresses []string) string {
 	digest := sha256.New()
-	writeCacheScopeValue(digest, token)
+	writeCacheScopeValue(digest, connectorToken)
 	writeCacheScopeValue(digest, protocol)
 
 	normalizedAddresses := append([]string(nil), addresses...)
@@ -62,7 +43,7 @@ func CacheScope(ctx context.Context, connectorToken, protocol string, addresses 
 	for _, address := range uniqueAddresses {
 		writeCacheScopeValue(digest, address)
 	}
-	return prefix + hex.EncodeToString(digest.Sum(nil))
+	return "connector-sha256-" + hex.EncodeToString(digest.Sum(nil))
 }
 
 func writeCacheScopeValue(digest hash.Hash, value string) {
