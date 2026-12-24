@@ -342,11 +342,11 @@
 | --- | --- | --- |
 | 11.1 | `./run-cloud.sh` 结束后查看 `.logs/<run-id>/polaris/backup/` | 出现 `svc#<namespace>#connector-sha256-…#agent_services.json`，文件名不含 token；JSON 为 `DiscoverResponse`：`code=200000`、`type=SERVICES`、`service.namespace=<namespace>`、`service.name=<scope>`、`service.service_type=SERVICE_TYPE_AI_AGENT`、`service.revision=<最后 revision>`，示例收尾时 `services` 为空数组 |
 | 11.2 | 关闭 `consumer.localCache.persistEnable` 后运行 | 不产生 `*agent_services.json`；即使持久化目录已有旧备份也不恢复，目录无快照时按首次加载失败处理 |
-| 11.3 | 用同一持久化目录、同一 token/协议/地址启动新进程 | 只恢复当前 scope 的备份为未确认快照；首次 `DiscoverAgentServices` 仍等服务端首个结果：新目录替换并重写备份，`DataNoChange` 确认恢复的快照，网络失败或超时回退到恢复的快照，鉴权失败清空快照并返回 `ErrCodeUnauthorized` |
+| 11.3 | 用同一持久化目录、同一 token/协议/地址启动新进程 | 只恢复当前 scope 的备份为未确认快照；首次 `DiscoverAgentServices` 仍等服务端首个结果：新目录替换并重写备份，`DataNoChange` 确认恢复的快照，仅网络错误或超时回退到恢复的快照；鉴权失败清空快照、删除备份文件并返回 `ErrCodeUnauthorized`（之后重启且服务端不可达时返回网络错误而不是旧目录）；其他协议或数据错误（非 Agent 条目、冲突 metadata）直接返回 `ErrCodeAgentDiscoveryUnsupported` / `ErrCodeInvalidResponse` |
 | 11.4 | 持久化目录中存在其他 scope 的备份 | 其他 scope 不恢复；超过 7 天的备份被删除，未超过 7 天的保留 |
-| 11.5 | 目录加载后超过 `consumer.localCache.serviceExpireTime` 未再读取 | 内存条目被淘汰，后台刷新任务注销，`svc#<namespace>#<scope>#agent_services.json` 备份被删除；之后再次查询会从空 revision 重新加载并重新写盘。期间有读取则按最近读取时间重新计时 |
+| 11.5 | 目录加载后超过 `consumer.localCache.serviceExpireTime` 未再读取 | 内存条目被淘汰，后台刷新任务注销，`svc#<namespace>#<scope>#agent_services.json` 备份被删除；之后再次查询会从空 revision 重新加载并重新写盘。期间有读取则按最近读取时间重新计时。`persistEnable=false` 时同样淘汰内存条目和刷新任务，只是不涉及文件 |
 
-验证原理：`updateAgentServices`（`plugin/localregistry/inmemory/model.go`）解析成功完整目录后调用 `PersistMessage`，文件名由 `ServiceEventKeyToFileName` 生成（`EventAgentServices.String()` 为 `agent_services`），内容由 `pb.BuildAgentServicesResponse` 构造；`PersistMessage` 立即唤醒写入协程，`LocalCache.Destroy` 退出前再 flush 未写任务，因此示例收尾的空目录快照不会丢。`loadCacheFromFiles` → `restoreAgentCatalog`（`plugin/localregistry/inmemory/inmemory.go`）在 `persistEnable` 打开时校验并恢复当前 scope 备份，`IsAgentServicesRemoteUpdated` 区分“仅磁盘恢复”和“服务端已确认”，`SyncDiscoverAgentServices`（`pkg/flow/agent_discovery_flow.go`）据此决定是否等待服务端首个结果以及失败/超时回退。`GetAgentServices` 读取时刷新 `lastVisitTime`，`eliminateExpiredCache` 对 Agent 目录不再特殊跳过，到期经 `eventToCacheHandlers[EventAgentServices].OnEventDeleted`（`deleteAgentServices`）统一注销任务、删除内存条目并把备份文件加入删除队列。写盘失败只记日志，不影响目录读取。
+验证原理：`updateAgentServices`（`plugin/localregistry/inmemory/model.go`）解析成功完整目录后调用 `PersistMessage`，文件名由 `ServiceEventKeyToFileName` 生成（`EventAgentServices.String()` 为 `agent_services`），内容由 `pb.BuildAgentServicesResponse` 构造；`PersistMessage` 立即唤醒写入协程，`LocalCache.Destroy` 退出前再 flush 未写任务，因此示例收尾的空目录快照不会丢。`loadCacheFromFiles` → `restoreAgentCatalog`（`plugin/localregistry/inmemory/inmemory.go`）在 `persistEnable` 打开时校验并恢复当前 scope 备份，`IsAgentServicesRemoteUpdated` 区分“仅磁盘恢复”和“服务端已确认”，`SyncDiscoverAgentServices`（`pkg/flow/agent_discovery_flow.go`）据此决定是否等待服务端首个结果以及失败/超时回退。未确认快照只对 `ErrCodeNetworkError` 和 `ErrCodeAPITimeoutError` 保留回退；鉴权失败在同一更新锁内用删除任务替换待写或已写的备份，其他错误直接写入错误状态让调用方收到；已确认快照继续容忍刷新错误。`GetAgentServices` 读取时刷新 `lastVisitTime`，`eliminateExpiredCache` 对 Agent 目录不再特殊跳过（`persistEnable=false` 只跳过其他类型），到期经 `eventToCacheHandlers[EventAgentServices].OnEventDeleted`（`deleteAgentServices`）统一注销任务、删除内存条目并把备份文件加入删除队列；`agentRegistryMu` 串行化注册与淘汰，连接器按任务实例标记注销并从流上移除 `agentTasks` 引用，晚到回包和重试不会重新调度已注销任务。写盘失败只记日志，不影响目录读取。
 
 ### 用例 12：保留进程与服务（--keep）
 
@@ -354,14 +354,16 @@
 
 | 步骤 | 操作 | 判定 |
 | --- | --- | --- |
-| 12.1 | `./run-cloud.sh --run-id=keep-01 --keep`（本地用 `verify.sh --run-id=keep-01 --keep`） | 先输出 `PASS`，再重建 `agent-a`、`agent-b` 并等目录回到 `[agent-a agent-b]`，打印 `RETAINED namespace=<ns> ... pid=<pid>` 后脚本返回 0；`.logs/keep-01/process.pid` 记录该 PID，进程在脚本退出后仍存活，`verify.log` 保留完整输出且包含 `RETAINED` 行 |
+| 12.1 | `./run-cloud.sh --run-id=keep-01 --keep`（本地用 `verify.sh --run-id=keep-01 --keep`） | 先输出 `VERIFIED`，再重建 `agent-a`、`agent-b` 并等目录回到 `[agent-a agent-b]`，打印 `RETAINED namespace=<ns> ... pid=<pid>` 后脚本返回 0；`.logs/keep-01/process.pid` 记录该 PID，进程在脚本退出后仍存活，`verify.log` 保留完整输出且包含 `RETAINED` 行；macOS 下临时 `env` 文件在启动前就是 `0600`，出现 `RETAINED` 后删除 |
 | 12.2 | 检查远端与本地缓存 | 命名空间内有 `ordinary-service`、`agent-a`、`agent-b` 三个服务；`polaris/backup/svc#<namespace>#<scope>#agent_services.json` 是非空快照（包含两个 Agent，revision 为重建后的新值） |
 | 12.3 | `./cleanup.sh --run-id=keep-01 --delete-service --dry-run --polaris-server <host>` | 打印 `retained-process: pid=<pid> run=keep-01`、3 个服务和命名空间以及 `dry-run: nothing changed`；进程仍存活，远端不变 |
-| 12.4 | `./cleanup.sh --run-id=keep-01 --stop-processes` | 打印 `stopped retained process`，进程退出，`process.pid`（及 macOS launchctl 任务）被清理；命名空间和 3 个服务仍保留 |
-| 12.5 | `./cleanup.sh --run-id=keep-01 --delete-service --force --polaris-server <host>` | 若进程仍存活先停进程，再删除 3 个服务和命名空间；再次执行返回 `namespace already absent` |
-| 12.6 | 不带 `--keep` 正常运行 | 行为不变：结束即清理，不留下进程、pid 文件和远端资源 |
+| 12.4 | `./cleanup.sh --run-id=keep-01 --stop-processes --dry-run` | 只打印 `retained-process: pid=<pid> run=keep-01` 和 `dry-run: nothing changed`；进程仍存活，`process.pid` 保留 |
+| 12.5 | `./cleanup.sh --run-id=keep-01 --stop-processes` | 打印 `stopped retained process`，进程退出，`process.pid`（及 macOS launchctl 任务）被清理；命名空间和 3 个服务仍保留 |
+| 12.6 | `./cleanup.sh --run-id=keep-01 --delete-service --force --polaris-server <host>` | 若进程仍存活先停进程，再删除 3 个服务和命名空间；再次执行返回 `namespace already absent` |
+| 12.7 | `POLARIS_KEEP_TIMEOUT=abc ./run-cloud.sh --run-id=keep-02 --keep` | 在启动保留进程之前就失败并返回 2；没有进程、没有 `process.pid`，也没有创建远端资源 |
+| 12.8 | 不带 `--keep` 正常运行 | 行为不变：结束即清理，清理成功后才输出 `PASS`，不留下进程、pid 文件和远端资源 |
 
-验证原理：`keepRetained`（`main.go`）在 PASS 后重建两个 Agent 并等待目录恢复为非空，打印 `RETAINED ... pid=<os.Getpid()>` 后阻塞在 `ctx.Done()`；保留进程收到 SIGINT/SIGTERM 只记录退出、不执行 `fx.cleanup`，远端资源只能由 `cleanup.sh --delete-service` 删除。`run-cloud.sh --keep` 在 Linux 用 `nohup` 后台启动二进制，在 macOS 用 `launchctl` 提交任务（环境变量经 `0600` 的临时 `env` 文件传递并在出现 `RETAINED` 后删除，`pack-logs.sh` 按文件名排除 `env`），从 `RETAINED` 行解析真实 PID 写入 `process.pid` 并返回；等待超时由 `POLARIS_KEEP_TIMEOUT`（默认 120s）控制。`cleanup.sh` 读取 `process.pid` 并用 `ps` 校验命令行包含 `polaris-agent-discovery-cache` 与 `-namespace <本轮命名空间>` 后才发送 SIGTERM（macOS 先 `launchctl remove` 防止重启），超时再 SIGKILL；`--run-id` 从 `run-info.txt` 读取实际命名空间，兼容自定义 `--namespace`。
+验证原理：普通模式的 `PASS` 由 `main` 在 `run` 返回后输出，此时 `defer` 中的清理已成功完成，清理失败会让 `run` 返回错误并输出 `FAIL`；`keepRetained`（`main.go`）在 `VERIFIED` 后重建两个 Agent 并等待目录恢复为非空，打印 `RETAINED ... pid=<os.Getpid()>` 后阻塞在 `ctx.Done()`；保留进程收到 SIGINT/SIGTERM 只记录退出、不执行 `fx.cleanup`，远端资源只能由 `cleanup.sh --delete-service` 删除。`run-cloud.sh --keep` 先校验 `POLARIS_KEEP_TIMEOUT`（默认 120s）再启动进程，在 Linux 用 `nohup` 后台启动二进制，在 macOS 用 `launchctl` 提交任务（环境变量经 `0600` 的临时 `env` 文件传递并校验权限，出现 `RETAINED` 后删除，`pack-logs.sh` 按文件名排除 `env`），从 `RETAINED` 行解析真实 PID 写入 `process.pid` 并返回。`cleanup.sh` 读取 `process.pid` 并用 `ps` 校验命令行包含 `polaris-agent-discovery-cache` 与 `-namespace <本轮命名空间>` 后才发送 SIGTERM（macOS 先 `launchctl remove` 防止重启），超时再 SIGKILL；`--dry-run`（含 `--stop-processes --dry-run`）只查询和打印，不发送信号、不改远端；`--run-id` 从 `run-info.txt` 读取实际命名空间，兼容自定义 `--namespace`。
 
 ## 自动化回归用例（mock gRPC）
 
@@ -373,14 +375,18 @@
 | `TestAgentDiscoveryPersistsCatalogAndRestoresOnRestart` | 校验落盘文件名与 JSON 内容（code/type/scope/service_type/revision/条目 metadata）；重启后恢复快照、首次请求携带恢复的 revision，服务端新目录替换快照并重写备份 |
 | `TestAgentDiscoveryRestoredCatalogConfirmedOnDataNoChange` | 重启后服务端返回 `DataNoChange` 时确认并使用恢复的快照，首次请求带恢复的 revision |
 | `TestAgentDiscoveryRestoredCatalogFallsBackWhenRefreshFails`、`TestAgentDiscoveryRestoredCatalogFallsBackOnTimeout` | 重启后首次刷新遇到 `Unavailable` 或超时时回退到磁盘快照，不返回错误、不等待完整 API 超时（失败场景） |
-| `TestAgentDiscoveryRestoredCatalogRejectedWhenUnauthorized` | 重启后首次刷新返回鉴权失败时清空快照并返回 `ErrCodeUnauthorized`，后续查询同样返回该错误 |
+| `TestAgentDiscoveryRestoredCatalogRejectedWhenUnauthorized` | 重启后首次刷新返回鉴权失败时清空快照、删除落盘备份并返回 `ErrCodeUnauthorized`，后续查询同样返回该错误；再次重启且服务端不可达时返回网络错误而不是旧目录 |
+| `TestAgentDiscoveryRestoredCatalogRejectedOnProtocolErrors` | 重启后首次刷新返回非 Agent 条目或冲突 metadata 时调用方得到 `ErrCodeAgentDiscoveryUnsupported` / `ErrCodeInvalidResponse`，不会回退到未确认快照 |
+| `TestAgentDiscoveryConfirmedCatalogToleratesInvalidRefresh` | 已确认的快照在后续刷新返回非法帧时仍可读取 |
 | `TestAgentDiscoveryPersistDisabledSkipsBackupAndRestore` | `persistEnable=false` 时不写备份，也不恢复已有备份，首次刷新失败直接报错 |
 | `TestAgentDiscoveryRestoreDropsStaleOtherScopeBackups` | 只恢复当前 scope；其他 scope 的近期备份保留，超过 7 天的备份被删除 |
 | `TestAgentDiscoveryCatalogExpiresLikeOtherCaches` | `serviceExpireTime` 到期未读取时目录条目与备份文件被淘汰，再次查询从空 revision 重新加载并重新落盘 |
+| `TestAgentDiscoveryCatalogExpiresWithoutPersistence` | `persistEnable=false` 时仍按 `serviceExpireTime` 淘汰内存条目并停止后台刷新，再次查询从空 revision 重新加载 |
+| `TestAgentDiscoverySurvivesHeaderlessOrdinaryError` | 共享流上最早的普通 `GetServices` 收到无 header 的业务错误帧时，错误交给该请求，Agent 首次加载继续等待并拿到自己的目录 |
 | `TestAgentDiscoveryAuthorizationAndNetworkFailures` | 未配置 token 时请求无鉴权头；`Unavailable` 保留旧快照；`AuthTokenForbidden` 与 `PermissionDenied` 清空快照并返回 `ErrCodeUnauthorized`；恢复后重新加载 |
 | `TestAgentDiscoveryCallerCancellationDoesNotCancelLoad` | 调用方 ctx 取消只结束本次等待，SDK 后台加载继续完成 |
 | `TestAgentDiscoveryDestroyReleasesWaitingCaller` | SDKContext 销毁唤醒等待首次加载的调用方，返回 `ErrCodeInvalidStateError` |
-| `TestAgentCatalogResponseRouting` | 普通 `SERVICES` 与 Agent `SERVICES` 同命名空间不并发；响应按命名空间/类型关联；无 header 的鉴权错误按发送顺序兜底 |
+| `TestAgentCatalogResponseRouting`、`TestHeaderlessReplyConsumesEarliestPendingTask`、`TestDeregisteredAgentTaskIsReleasedAndNotRescheduled` | 普通 `SERVICES` 与 Agent `SERVICES` 同命名空间不并发；响应按命名空间/类型关联；无 header 的错误帧按发送顺序交给最早的在途请求；注销按任务实例释放 `agentTasks` 引用且不误删同 key 的新实例，晚到回包和重试不再调度已注销任务 |
 | `TestAgentDiscoveryUsesShortestRequestBudget`、`TestAgentDiscoveryRequiresCacheAndValidRequest` | 等待预算取 `global.api.timeout` 与调用方 deadline 较小值；无缓存能力返回 `ErrCodeAgentDiscoveryUnsupported`；调用级 token（含显式空值）返回 `ErrCodeAPIInvalidArgument` |
 | `pkg/model/pb` 下 `TestAgentServicesProtoCopiesCatalog`、`TestValidateAgentServicesMessage`、`TestAgentDiscoveryFiltersDeduplicatesAndCopiesServices`、`TestAgentDiscoveryAcceptsMergedHeaderWithoutServiceType`、`TestAgentDiscoveryRejectsInvalidResponses`、`TestAgentDiscoveryMapsBusinessErrorsAndPreservesServerCode`、`TestAgentServicesBackupRoundTrip`、`TestParseAgentServicesBackupRejectsInvalidHeader` | 响应校验、去重与 metadata 复制、合并响应头兼容、非法响应拒绝、业务错误码映射、落盘响应与备份恢复的往返及 header 校验（scope/类型/namespace/响应类型） |
 | `internal/agentdiscovery` 的 `TestCacheScope` | 缓存 scope 只取决于连接器 token、协议和地址集合（顺序、重复无关），不包含明文 token |

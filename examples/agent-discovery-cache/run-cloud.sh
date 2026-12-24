@@ -166,6 +166,9 @@ printf '[agent-discovery-cache] logs: %s\n' "${run_dir}"
 if [[ "${keep}" == "true" ]]; then
     log_file="${run_dir}/verify.log"
     pid_file="${run_dir}/process.pid"
+    keep_timeout="${POLARIS_KEEP_TIMEOUT:-120}"
+    [[ "${keep_timeout}" =~ ^[0-9]+$ ]] && ((keep_timeout > 0)) ||
+        die "invalid POLARIS_KEEP_TIMEOUT: ${keep_timeout}"
     keep_label=""
     proc=""
     cleanup_keep_launcher() {
@@ -182,22 +185,33 @@ if [[ "${keep}" == "true" ]]; then
     if [[ "$(uname -s)" == "Darwin" ]] && command -v launchctl >/dev/null 2>&1; then
         # launchd jobs do not inherit this shell's environment; pass it through a private
         # file that pack-logs.sh excludes by name and that is removed once the run is retained.
-        (
+        if ! (
             umask 077
-            if [[ -n "${POLARIS_TOKEN:-}" ]]; then
-                printf 'export POLARIS_TOKEN=%q\n' "${POLARIS_TOKEN}"
-            fi
-            if [[ -n "${server}" ]]; then
-                printf 'export POLARIS_SERVER=%q\n' "${server}"
-            else
-                for var in POLARIS_SERVER_ADDRESS POLARIS_CONSOLE_ADDRESS; do
-                    eval "val=\${${var}:-}"
-                    if [[ -n "${val}" ]]; then
-                        printf 'export %s=%q\n' "${var}" "${val}"
-                    fi
-                done
-            fi
-        ) > "${run_dir}/env"
+            {
+                if [[ -n "${POLARIS_TOKEN:-}" ]]; then
+                    printf 'export POLARIS_TOKEN=%q\n' "${POLARIS_TOKEN}"
+                fi
+                if [[ -n "${server}" ]]; then
+                    printf 'export POLARIS_SERVER=%q\n' "${server}"
+                else
+                    for var in POLARIS_SERVER_ADDRESS POLARIS_CONSOLE_ADDRESS; do
+                        eval "val=\${${var}:-}"
+                        if [[ -n "${val}" ]]; then
+                            printf 'export %s=%q\n' "${var}" "${val}"
+                        fi
+                    done
+                fi
+            } > "${run_dir}/env"
+            chmod 600 "${run_dir}/env"
+        ); then
+            rm -f -- "${run_dir}/env"
+            die "failed to create private env file ${run_dir}/env"
+        fi
+        env_mode="$(stat -c '%a' "${run_dir}/env" 2>/dev/null || stat -f '%Lp' "${run_dir}/env" 2>/dev/null || true)"
+        if [[ "${env_mode}" != "600" ]]; then
+            rm -f -- "${run_dir}/env"
+            die "env file mode is ${env_mode:-unknown}, expected 600"
+        fi
         quoted_env="$(printf '%q' "${run_dir}/env")"
         quoted_run_dir="$(printf '%q' "${run_dir}")"
         quoted_binary="$(printf '%q' "${binary}")"
@@ -236,9 +250,6 @@ if [[ "${keep}" == "true" ]]; then
         proc=$!
     fi
 
-    keep_timeout="${POLARIS_KEEP_TIMEOUT:-120}"
-    [[ "${keep_timeout}" =~ ^[0-9]+$ ]] && ((keep_timeout > 0)) ||
-        die "invalid POLARIS_KEEP_TIMEOUT: ${keep_timeout}"
     deadline=$((SECONDS + keep_timeout))
     retained=false
     while true; do

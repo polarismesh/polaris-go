@@ -36,8 +36,10 @@
 - `DiscoverAgentServices` 首次等待目录加载，随后读取本地缓存。SDK 复用 Discover 常驻流每 2 秒刷新目录并携带 revision。
   鉴权使用 `global.serverConnector.token`，传入调用级凭证时返回 `ErrCodeAPIInvalidArgument`。
   开启 `consumer.localCache.persistEnable` 时，Agent 目录快照写入 `polaris/backup`（`svc#<namespace>#<scope>#agent_services.json`）；
-  重启后先恢复为未确认快照，首次查询仍等服务端确认或更新，网络失败或超时时回退，鉴权失败则清空。
-  目录与其他 LocalCache 条目共用 `consumer.localCache.serviceExpireTime` 有效期，到期未读取会淘汰并删除备份。
+  重启后先恢复为未确认快照，首次查询仍等服务端确认或更新，仅网络错误或超时时回退；
+  鉴权失败清空快照并删除备份，其他协议或数据错误直接返回。
+  目录与其他 LocalCache 条目共用 `consumer.localCache.serviceExpireTime` 有效期，到期未读取会淘汰并删除备份
+  （关闭持久化时仍淘汰内存条目和刷新任务）。
   本地验证、Linux 部署包、日志打包和清理脚本见 [Agent 目录验证](examples/agent-discovery-cache/README-zh.md)。
   示例支持 `--keep` 保留验证进程与远端服务，由 `cleanup.sh --run-id` 的 `--stop-processes` 或 `--delete-service` 显式清理。
 

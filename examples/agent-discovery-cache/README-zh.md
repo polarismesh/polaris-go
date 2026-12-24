@@ -110,11 +110,11 @@ POLARIS_SERVER=polaris.example ./run-cloud.sh
 - `verify.log`：程序输出
 - `run-info.txt`：run ID、命名空间、开始时间、服务端地址、鉴权模式、二进制和打包信息
 - `sdk/`：Polaris SDK 日志，其中 `sdk/network/polaris-network.log` 记录 Discover 请求和响应
-- `polaris/backup/`：LocalCache 持久化目录，示例开启了 `consumer.localCache.persistEnable`，运行时会生成 `client_info*.json`、空的 `config/`，以及 Agent 目录快照 `svc#<namespace>#connector-sha256-…#agent_services.json`（文件名为命名空间和本次连接配置的 scope，不含 token；最后一次应用的是空目录快照）。重启后同一持久化目录和连接配置会先恢复该快照但标记为未确认，首次查询仍等服务端确认或更新，服务端不可达或超时时回退到它，鉴权失败则清空并报错；`persistEnable=false` 时不写也不恢复。Agent 目录与其他缓存使用同一有效期 `consumer.localCache.serviceExpireTime`（默认 24h）：超过该时间未被读取即淘汰内存条目、注销刷新任务并删除备份文件
+- `polaris/backup/`：LocalCache 持久化目录，示例开启了 `consumer.localCache.persistEnable`，运行时会生成 `client_info*.json`、空的 `config/`，以及 Agent 目录快照 `svc#<namespace>#connector-sha256-…#agent_services.json`（文件名为命名空间和本次连接配置的 scope，不含 token；最后一次应用的是空目录快照）。重启后同一持久化目录和连接配置会先恢复该快照但标记为未确认，首次查询仍等服务端确认或更新：仅在网络错误或超时时回退到它，鉴权失败清空快照并同时删除备份文件，其他协议或数据错误直接返回错误而不回退；`persistEnable=false` 时不写也不恢复。Agent 目录与其他缓存使用同一有效期 `consumer.localCache.serviceExpireTime`（默认 24h）：超过该时间未被读取即淘汰内存条目、注销刷新任务并删除备份文件（关闭持久化时仍淘汰内存条目和刷新任务）
 
 ## 保留进程与资源（--keep）
 
-默认情况下，验证程序结束后立即清理命名空间和服务。加上 `--keep` 后，程序先完成全部验证并输出 `PASS`，再重新创建 `agent-a`、`agent-b` 两个 Agent 服务、确认目录恢复为 `[agent-a agent-b]`，然后保留进程与远端资源并由脚本返回：
+默认情况下，验证程序结束后立即清理命名空间和服务，清理成功后才输出 `PASS`。加上 `--keep` 后，程序先完成全部验证并输出 `VERIFIED`，再重新创建 `agent-a`、`agent-b` 两个 Agent 服务、确认目录恢复为 `[agent-a agent-b]`，然后保留进程与远端资源并由脚本返回：
 
 ```bash
 POLARIS_SERVER=polaris.example ./run-cloud.sh --run-id=keep-01 --keep
@@ -134,6 +134,9 @@ POLARIS_SERVER=polaris.example ./run-cloud.sh --run-id=keep-01 --keep
 # 只停进程，远端服务和命名空间保留
 ./cleanup.sh --run-id=keep-01 --stop-processes
 
+# 只查看要停的进程：不停进程、不改远端
+./cleanup.sh --run-id=keep-01 --stop-processes --dry-run
+
 # 停进程并删除本轮服务与命名空间
 ./cleanup.sh --run-id=keep-01 --delete-service --force --polaris-server "$POLARIS_SERVER"
 
@@ -141,7 +144,7 @@ POLARIS_SERVER=polaris.example ./run-cloud.sh --run-id=keep-01 --keep
 ./cleanup.sh --run-id=keep-01 --delete-service --dry-run --polaris-server "$POLARIS_SERVER"
 ```
 
-`cleanup.sh --run-id` 会从 `.logs/<run-id>/run-info.txt` 读取实际命名空间（自定义 `--namespace` 同样适用），并校验命令行确认 `process.pid` 属于本轮再停止；保留进程收到 SIGTERM 后只退出，不删除远端。`--delete-service` 非 `--dry-run` 时会先停进程再删除服务和命名空间。使用 `--log-dir` 时请同样传给 `cleanup.sh`。
+`cleanup.sh --run-id` 会从 `.logs/<run-id>/run-info.txt` 读取实际命名空间（自定义 `--namespace` 同样适用），并校验命令行确认 `process.pid` 属于本轮再停止；保留进程收到 SIGTERM 后只退出，不删除远端。`--dry-run` 只展示计划，不发送信号也不改远端。`--delete-service` 非 `--dry-run` 时会先停进程再删除服务和命名空间。使用 `--log-dir` 时请同样传给 `cleanup.sh`。
 
 ## 日志回传
 

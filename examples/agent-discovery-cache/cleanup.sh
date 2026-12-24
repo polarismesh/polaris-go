@@ -27,6 +27,7 @@ Usage: ./cleanup.sh [options]
   --namespace NAME           target this agent-cache-* namespace instead
   --log-dir DIR              log root holding <run-id>/process.pid (default ./.logs)
   --stop-processes           stop the retained --keep process only; keep remote resources
+                             (with --dry-run only prints the target process)
   --polaris-server HOST      required with --delete-service, or POLARIS_SERVER
   --polaris-http-port PORT   Console HTTP port, overrides POLARIS_HTTP_PORT and the default 8090
   --console-address URL      Console base URL, overrides POLARIS_CONSOLE_ADDRESS and host/port
@@ -212,6 +213,16 @@ if [[ "${delete}" != "true" && "${stop_processes}" != "true" ]]; then
     exit 0
 fi
 if [[ "${stop_processes}" == "true" && "${delete}" != "true" ]]; then
+    if [[ "${dry_run}" == "true" ]]; then
+        retained="$(retained_pid)"
+        if [[ -n "${retained}" ]]; then
+            echo "retained-process: pid=${retained} run=${run_id}"
+        else
+            echo "no live retained process for run ${run_id}"
+        fi
+        echo "dry-run: nothing changed"
+        exit 0
+    fi
     stop_retained_process
     exit 0
 fi

@@ -348,6 +348,24 @@ func (s *CacheObject) persistAgentServices(catalog *pb.AgentServicesProto) {
 	}
 }
 
+// removeAgentServicesBackup replaces a pending or written backup with a delete task.
+func (s *CacheObject) removeAgentServicesBackup() {
+	if !s.registry.persistEnable {
+		return
+	}
+	s.registry.queuePersistTask(lrplug.ServiceEventKeyToFileName(*s.serviceValueKey), &persistTask{op: deleteCache})
+}
+
+// agentCatalogFallbackError reports whether an unconfirmed snapshot may stay readable for this error.
+func agentCatalogFallbackError(err model.SDKError) bool {
+	switch err.ErrorCode() {
+	case model.ErrCodeNetworkError, model.ErrCodeAPITimeoutError:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *CacheObject) updateAgentServices(event *serverconnector.ServiceEvent) {
 	s.agentUpdateMu.Lock()
 	defer s.agentUpdateMu.Unlock()
@@ -377,18 +395,28 @@ func (s *CacheObject) updateAgentServices(event *serverconnector.ServiceEvent) {
 	}
 	if err != nil {
 		s.registry.logCtx.GetCacheLogger().Warnf("Agent catalog update failed for namespace %q: %v", s.serviceValueKey.Namespace, err)
-		if err.ErrorCode() != model.ErrCodeUnauthorized && current != nil &&
-			(current.catalog != nil || current.err != nil && current.err.ErrorCode() == model.ErrCodeUnauthorized) {
-			if current.cacheLoaded {
+		switch {
+		case err.ErrorCode() == model.ErrCodeUnauthorized:
+			// The server rejected this credential, so the persisted snapshot is invalid as well.
+		case current == nil:
+		case current.cacheLoaded:
+			if agentCatalogFallbackError(err) {
 				// Wake callers waiting on the restored snapshot so they can fall back to it now.
 				s.notifier.Notify(err)
+				return
 			}
+			// Protocol and data errors must reach the caller instead of an unconfirmed snapshot.
+		case current.catalog != nil || current.err != nil && current.err.ErrorCode() == model.ErrCodeUnauthorized:
+			// A snapshot confirmed by the server tolerates refresh failures.
 			return
 		}
 	}
 	s.agentServices.Store(&agentServicesState{catalog: catalog, err: err})
-	if err == nil {
+	switch {
+	case err == nil:
 		s.persistAgentServices(catalog)
+	case err.ErrorCode() == model.ErrCodeUnauthorized:
+		s.removeAgentServicesBackup()
 	}
 	if waitingFirstResult {
 		s.notifier.Notify(err)

@@ -110,11 +110,11 @@ Logs are written to `.logs/<run-id>/`:
 - `verify.log`: program output
 - `run-info.txt`: run ID, namespace, start time, server address, auth mode, binary and package information
 - `sdk/`: Polaris SDK logs, where `sdk/network/polaris-network.log` records Discover requests and responses
-- `polaris/backup/`: the LocalCache persistence directory. The example enables `consumer.localCache.persistEnable`, so a run writes `client_info*.json`, an empty `config/`, and the Agent catalog snapshot `svc#<namespace>#connector-sha256-…#agent_services.json` (the file name carries the namespace and the connector scope, never the token; the last snapshot written is the empty catalog). A restart with the same persist directory and connector settings restores the snapshot as unconfirmed: the first query still waits for the server to confirm or replace it, falls back to it when the server is unreachable or times out, and clears it on an authorization failure. With `persistEnable=false` nothing is written or restored. Agent catalogs share `consumer.localCache.serviceExpireTime` (24h by default) with other cached resources: when unread for that long the entry leaves memory, its refresh task is deregistered and the backup file is deleted.
+- `polaris/backup/`: the LocalCache persistence directory. The example enables `consumer.localCache.persistEnable`, so a run writes `client_info*.json`, an empty `config/`, and the Agent catalog snapshot `svc#<namespace>#connector-sha256-…#agent_services.json` (the file name carries the namespace and the connector scope, never the token; the last snapshot written is the empty catalog). A restart with the same persist directory and connector settings restores the snapshot as unconfirmed: the first query still waits for the server to confirm or replace it, falls back to it only on a network error or timeout, clears it and deletes the backup on an authorization failure, and returns protocol or data errors instead of falling back. With `persistEnable=false` nothing is written or restored. Agent catalogs share `consumer.localCache.serviceExpireTime` (24h by default) with other cached resources: when unread for that long the entry leaves memory, its refresh task is deregistered and the backup file is deleted (memory eviction also happens with persistence disabled).
 
 ## Keep the process and fixtures (--keep)
 
-By default the program removes its namespace and services as soon as it finishes. With `--keep` it first completes every check (`PASS`), recreates the two Agent services `agent-a` and `agent-b`, waits for the catalog to show `[agent-a agent-b]` again, then keeps the process and remote fixtures alive and returns:
+By default the program removes its namespace and services as soon as it finishes and prints `PASS` only after that cleanup succeeds. With `--keep` it first completes every check (`VERIFIED`), recreates the two Agent services `agent-a` and `agent-b`, waits for the catalog to show `[agent-a agent-b]` again, then keeps the process and remote fixtures alive and returns:
 
 ```bash
 POLARIS_SERVER=polaris.example ./run-cloud.sh --run-id=keep-01 --keep
@@ -134,6 +134,9 @@ A retained run is cleaned only by explicit commands:
 # Stop the process only; remote services and namespace stay.
 ./cleanup.sh --run-id=keep-01 --stop-processes
 
+# Print the process that would be stopped: no signal, no remote change.
+./cleanup.sh --run-id=keep-01 --stop-processes --dry-run
+
 # Stop the process and delete this run's services and namespace.
 ./cleanup.sh --run-id=keep-01 --delete-service --force --polaris-server "$POLARIS_SERVER"
 
@@ -141,7 +144,7 @@ A retained run is cleaned only by explicit commands:
 ./cleanup.sh --run-id=keep-01 --delete-service --dry-run --polaris-server "$POLARIS_SERVER"
 ```
 
-`cleanup.sh --run-id` reads the actual namespace from `.logs/<run-id>/run-info.txt` (so a custom `--namespace` works too) and checks the process command line before stopping the pid recorded in `process.pid`. A retained process handles SIGTERM by exiting without deleting remote resources. Without `--dry-run`, `--delete-service` stops the process first, then deletes the services and namespace. When `--log-dir` is used, pass it to `cleanup.sh` as well.
+`cleanup.sh --run-id` reads the actual namespace from `.logs/<run-id>/run-info.txt` (so a custom `--namespace` works too) and checks the process command line before stopping the pid recorded in `process.pid`. A retained process handles SIGTERM by exiting without deleting remote resources. `--dry-run` only prints the plan and sends no signal. Without `--dry-run`, `--delete-service` stops the process first, then deletes the services and namespace. When `--log-dir` is used, pass it to `cleanup.sh` as well.
 
 ## Bring the logs back
 

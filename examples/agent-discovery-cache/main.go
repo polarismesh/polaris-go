@@ -75,6 +75,10 @@ func main() {
 		log.Printf("FAIL %v", err)
 		os.Exit(1)
 	}
+	if !opts.keep {
+		// 普通模式的清理在 run 返回前完成，清理失败时 run 已返回错误
+		log.Print("PASS Agent catalog refresh over Polaris Discover")
+	}
 }
 
 func (o *options) setAddresses() error {
@@ -181,10 +185,10 @@ func run(ctx context.Context, opts options) (runErr error) {
 	if err := verifyCatalog(ctx, &fx, discovery, trace, opts.timeout); err != nil {
 		return err
 	}
-	log.Print("PASS Agent catalog refresh over Polaris Discover")
 	if !opts.keep {
 		return nil
 	}
+	log.Print("VERIFIED Agent catalog refresh over Polaris Discover")
 	if err := keepRetained(ctx, &fx, discovery, opts.timeout); err != nil {
 		return err
 	}

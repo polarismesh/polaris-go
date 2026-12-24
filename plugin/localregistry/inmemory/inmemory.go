@@ -80,7 +80,10 @@ type LocalCache struct {
 	// 系统服务集合，用于比对本地缓存
 	serverServicesSet   map[model.ServiceKey]clusterAndInterval
 	agentDiscoveryScope string
-	globalCtx           sdk.ValueContext
+	// agentRegistryMu serializes catalog registration and eviction so a deregistration
+	// always targets the task instance bound to the evicted cache object.
+	agentRegistryMu sync.Mutex
+	globalCtx       sdk.ValueContext
 	// 插件工厂
 	plugins plugin.Supplier
 	// 主流程engine
@@ -884,6 +887,8 @@ func (g *LocalCache) agentServicesKey(namespace string) model.ServiceEventKey {
 // LoadAgentServices registers the catalog on the connector's background discovery stream.
 func (g *LocalCache) LoadAgentServices(namespace string) (*common.Notifier, error) {
 	key := g.agentServicesKey(namespace)
+	g.agentRegistryMu.Lock()
+	defer g.agentRegistryMu.Unlock()
 	return g.loadRemoteValue(&key, g.eventToCacheHandlers[model.EventAgentServices])
 }
 
@@ -894,6 +899,8 @@ func (g *LocalCache) agentServicesHandlers() CacheHandlers {
 // deleteAgentServices removes an expired catalog together with its background task and backup file.
 func (g *LocalCache) deleteAgentServices(svcKey *model.ServiceEventKey, _ interface{}) {
 	g.logCtx.GetBaseLogger().Infof("%s, deregister %s", g.GetSDKContextID(), svcKey)
+	g.agentRegistryMu.Lock()
+	defer g.agentRegistryMu.Unlock()
 	if value, ok := g.serviceMap.Load(*svcKey); ok {
 		if cacheObject, ok := value.(*CacheObject); ok {
 			cacheObject.evictAgentServices()
@@ -1082,7 +1089,8 @@ func (g *LocalCache) eliminateExpiredCache() {
 			currentTime := g.globalCtx.Now().UnixNano()
 			g.serviceMap.Range(func(k, v interface{}) bool {
 				svcEvKey := k.(model.ServiceEventKey)
-				if !g.persistEnable {
+				if !g.persistEnable && svcEvKey.Type != model.EventAgentServices {
+					// 关闭持久化时保持其他缓存类型原有的不淘汰行为。
 					return true
 				}
 				cacheObjectValue := v.(*CacheObject)

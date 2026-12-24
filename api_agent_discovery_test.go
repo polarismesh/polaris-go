@@ -590,20 +590,24 @@ func TestAgentDiscoveryRestoredCatalogFallsBackWhenRefreshFails(t *testing.T) {
 }
 
 func TestAgentDiscoveryRestoredCatalogRejectedWhenUnauthorized(t *testing.T) {
-	var restored atomic.Bool
+	var phase atomic.Int32
 	address := startAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
 		_ context.Context, req *apiservice.DiscoverRequest,
 	) (*apiservice.DiscoverResponse, error) {
-		if !restored.Load() {
+		switch phase.Load() {
+		case 0:
 			return newAgentCatalogResponse("Production", "r1",
 				newAgentCatalogService("Production", "first", nil)), nil
+		case 1:
+			return &apiservice.DiscoverResponse{
+				Code:    wrapperspb.UInt32(uint32(apimodel.Code_AuthTokenForbidden)),
+				Info:    wrapperspb.String("token forbidden"),
+				Type:    apiservice.DiscoverResponse_SERVICES,
+				Service: req.GetService(),
+			}, nil
+		default:
+			return nil, status.Error(codes.Unavailable, "network interrupted")
 		}
-		return &apiservice.DiscoverResponse{
-			Code:    wrapperspb.UInt32(uint32(apimodel.Code_AuthTokenForbidden)),
-			Info:    wrapperspb.String("token forbidden"),
-			Type:    apiservice.DiscoverResponse_SERVICES,
-			Service: req.GetService(),
-		}, nil
 	}})
 	persistDir := filepath.Join(t.TempDir(), "cache")
 	first := newAgentDiscoveryTestContext(t, address, "connector-token", persistDir, true, 5*time.Second)
@@ -613,7 +617,8 @@ func TestAgentDiscoveryRestoredCatalogRejectedWhenUnauthorized(t *testing.T) {
 	_, _ = waitForAgentCatalogBackup(t, persistDir, nil)
 	first.Destroy()
 
-	restored.Store(true)
+	// A rejected credential clears the catalog and its persisted backup.
+	phase.Store(1)
 	second := newAgentDiscoveryTestContext(t, address, "connector-token", persistDir, true, 5*time.Second)
 	_, err = NewAgentDiscoveryAPIByContext(second).DiscoverAgentServices(
 		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
@@ -621,6 +626,118 @@ func TestAgentDiscoveryRestoredCatalogRejectedWhenUnauthorized(t *testing.T) {
 	_, err = NewAgentDiscoveryAPIByContext(second).DiscoverAgentServices(
 		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
 	require.Equal(t, model.ErrCodeUnauthorized, model.GetErrorCodeFromError(err))
+	require.Eventually(t, func() bool {
+		return len(agentCatalogBackupFiles(persistDir)) == 0
+	}, 3*time.Second, 20*time.Millisecond, "rejected Agent catalog backup was not removed")
+	second.Destroy()
+
+	// A later restart that cannot reach the server must fail instead of serving the rejected catalog.
+	phase.Store(2)
+	third := newAgentDiscoveryTestContext(t, address, "connector-token", persistDir, true, 3*time.Second)
+	_, err = NewAgentDiscoveryAPIByContext(third).DiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.Equal(t, model.ErrCodeNetworkError, model.GetErrorCodeFromError(err))
+}
+
+func TestAgentDiscoveryRestoredCatalogRejectedOnProtocolErrors(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		response func() *apiservice.DiscoverResponse
+		code     model.ErrCode
+	}{
+		{
+			name: "non agent entry",
+			response: func() *apiservice.DiscoverResponse {
+				return newAgentCatalogResponse("Production", "r2", &apiservice.Service{
+					Namespace: wrapperspb.String("Production"),
+					Name:      wrapperspb.String("plain-service"),
+				})
+			},
+			code: model.ErrCodeAgentDiscoveryUnsupported,
+		},
+		{
+			name: "conflicting metadata",
+			response: func() *apiservice.DiscoverResponse {
+				return newAgentCatalogResponse("Production", "r2",
+					newAgentCatalogService("Production", "first", map[string]string{"version": "one"}),
+					newAgentCatalogService("Production", "first", map[string]string{"version": "two"}))
+			},
+			code: model.ErrCodeInvalidResponse,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var restored atomic.Bool
+			address := startAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
+				_ context.Context, _ *apiservice.DiscoverRequest,
+			) (*apiservice.DiscoverResponse, error) {
+				if !restored.Load() {
+					return newAgentCatalogResponse("Production", "r1",
+						newAgentCatalogService("Production", "first", nil)), nil
+				}
+				return test.response(), nil
+			}})
+			persistDir := filepath.Join(t.TempDir(), "cache")
+			first := newAgentDiscoveryTestContext(t, address, "connector-token", persistDir, true, 5*time.Second)
+			_, err := NewAgentDiscoveryAPIByContext(first).DiscoverAgentServices(
+				context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+			require.NoError(t, err)
+			_, _ = waitForAgentCatalogBackup(t, persistDir, nil)
+			first.Destroy()
+
+			// Protocol and data errors reach the caller instead of the unconfirmed snapshot.
+			restored.Store(true)
+			second := newAgentDiscoveryTestContext(t, address, "connector-token", persistDir, true, 5*time.Second)
+			_, err = NewAgentDiscoveryAPIByContext(second).DiscoverAgentServices(
+				context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+			require.Equal(t, test.code, model.GetErrorCodeFromError(err))
+			_, err = NewAgentDiscoveryAPIByContext(second).DiscoverAgentServices(
+				context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+			require.Equal(t, test.code, model.GetErrorCodeFromError(err))
+		})
+	}
+}
+
+func TestAgentDiscoveryConfirmedCatalogToleratesInvalidRefresh(t *testing.T) {
+	frames := make(chan *apiservice.DiscoverRequest, 16)
+	var invalid atomic.Bool
+	address := startAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
+		_ context.Context, req *apiservice.DiscoverRequest,
+	) (*apiservice.DiscoverResponse, error) {
+		frames <- req
+		if invalid.Load() {
+			return newAgentCatalogResponse("Production", "r2", &apiservice.Service{
+				Namespace: wrapperspb.String("Production"),
+				Name:      wrapperspb.String("plain-service"),
+			}), nil
+		}
+		return newAgentCatalogResponse("Production", "r1",
+			newAgentCatalogService("Production", "first", nil)), nil
+	}})
+	sdkContext := newAgentDiscoveryTestContext(t, address, "connector-token", filepath.Join(t.TempDir(), "cache"), true, 5*time.Second)
+
+	discovery := NewAgentDiscoveryAPIByContext(sdkContext)
+	req := &model.DiscoverAgentServicesRequest{Namespace: "Production"}
+	response, err := discovery.DiscoverAgentServices(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "r1", response.CatalogRevision)
+	for len(frames) > 0 {
+		<-frames
+	}
+
+	// Once the server starts sending invalid frames the confirmed snapshot stays readable.
+	invalid.Store(true)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-frames:
+		case <-time.After(6 * time.Second):
+			t.Fatal("no refresh request arrived")
+		}
+	}
+	response, err = discovery.DiscoverAgentServices(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "r1", response.CatalogRevision)
+	require.Len(t, response.Services, 1)
+	require.Equal(t, "first", response.Services[0].Name)
 }
 
 func TestAgentDiscoveryRestoredCatalogFallsBackOnTimeout(t *testing.T) {
@@ -783,4 +900,102 @@ reload:
 		}
 	}
 	_, _ = waitForAgentCatalogBackup(t, persistDir, nil)
+}
+
+func TestAgentDiscoveryCatalogExpiresWithoutPersistence(t *testing.T) {
+	frames := make(chan *apiservice.DiscoverRequest, 32)
+	address := startAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
+		_ context.Context, req *apiservice.DiscoverRequest,
+	) (*apiservice.DiscoverResponse, error) {
+		frames <- req
+		return newAgentCatalogResponse("Production", "r1",
+			newAgentCatalogService("Production", "first", nil)), nil
+	}})
+	persistDir := filepath.Join(t.TempDir(), "cache")
+	cfg := config.NewDefaultConfiguration([]string{address})
+	cfg.GetGlobal().GetServerConnector().SetToken("connector-token")
+	cfg.GetGlobal().GetAPI().SetTimeout(5 * time.Second)
+	cfg.GetGlobal().GetStatReporter().SetEnable(false)
+	cfg.GetConsumer().GetLocalCache().SetPersistEnable(false)
+	cfg.GetConsumer().GetLocalCache().SetPersistDir(persistDir)
+	cfg.GetConsumer().GetLocalCache().SetServiceExpireTime(config.DefaultMinServiceExpireTime)
+	sdkContext, err := sdkapi.InitContextByConfig(cfg)
+	require.NoError(t, err)
+	t.Cleanup(sdkContext.Destroy)
+
+	discovery := NewAgentDiscoveryAPIByContext(sdkContext)
+	req := &model.DiscoverAgentServicesRequest{Namespace: "Production"}
+	response, err := discovery.DiscoverAgentServices(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "r1", response.CatalogRevision)
+	require.Empty(t, agentCatalogBackupFiles(persistDir))
+
+	// Without persistence the memory entry and its refresh task still expire.
+	time.Sleep(9 * time.Second)
+	for len(frames) > 0 {
+		<-frames
+	}
+	time.Sleep(3 * time.Second)
+	require.Empty(t, frames, "expired catalog must stop refreshing without persistence")
+
+	// A later query reloads the catalog from scratch with an empty revision.
+	response, err = discovery.DiscoverAgentServices(context.Background(), req)
+	require.NoError(t, err)
+	require.Equal(t, "r1", response.CatalogRevision)
+	select {
+	case frame := <-frames:
+		require.Empty(t, frame.GetService().GetRevision().GetValue())
+	case <-time.After(6 * time.Second):
+		t.Fatal("expired catalog was not reloaded from the server")
+	}
+}
+
+func TestAgentDiscoverySurvivesHeaderlessOrdinaryError(t *testing.T) {
+	ordinaryArrived := make(chan struct{}, 1)
+	address := startAgentDiscoveryServer(t, &agentDiscoveryGRPCServer{handler: func(
+		_ context.Context, req *apiservice.DiscoverRequest,
+	) (*apiservice.DiscoverResponse, error) {
+		if req.GetService().GetServiceType() != apiservice.ServiceType_SERVICE_TYPE_AI_AGENT {
+			select {
+			case ordinaryArrived <- struct{}{}:
+			default:
+			}
+			// Polaris may answer an ordinary Discover without a service header.
+			return &apiservice.DiscoverResponse{
+				Code: wrapperspb.UInt32(uint32(apimodel.Code_AuthTokenForbidden)),
+				Info: wrapperspb.String("token forbidden"),
+			}, nil
+		}
+		return newAgentCatalogResponse("Production", "r1",
+			newAgentCatalogService("Production", "first", nil)), nil
+	}})
+	sdkContext := newAgentDiscoveryTestContext(t, address, "connector-token", filepath.Join(t.TempDir(), "cache"), true, 5*time.Second)
+
+	ordinaryDone := make(chan error, 1)
+	go func() {
+		consumer := NewConsumerAPIByContext(sdkContext)
+		_, err := consumer.GetServices(&GetServicesRequest{
+			GetServicesRequest: model.GetServicesRequest{Namespace: "Production"},
+		})
+		ordinaryDone <- err
+	}()
+	select {
+	case <-ordinaryArrived:
+	case <-time.After(4 * time.Second):
+		t.Fatal("ordinary GetServices request never reached the server")
+	}
+
+	// The header-less ordinary error must not end the shared stream before the Agent
+	// catalog receives its own reply.
+	response, err := NewAgentDiscoveryAPIByContext(sdkContext).DiscoverAgentServices(
+		context.Background(), &model.DiscoverAgentServicesRequest{Namespace: "Production"})
+	require.NoError(t, err)
+	require.Equal(t, "r1", response.CatalogRevision)
+	require.Len(t, response.Services, 1)
+	require.Equal(t, "first", response.Services[0].Name)
+	select {
+	case <-ordinaryDone:
+	case <-time.After(4 * time.Second):
+		t.Fatal("ordinary GetServices call did not return")
+	}
 }

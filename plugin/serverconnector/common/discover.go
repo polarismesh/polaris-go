@@ -80,6 +80,8 @@ type DiscoverConnector struct {
 	retryPriorityTaskChannel chan model.ServiceEventKey
 	// 定时轮询任务集合
 	updateTaskSet *sync.Map
+	// 已注册的任务实例，用于按实例注销
+	registeredTasks *sync.Map
 	// 连接管理器
 	connManager network.ConnectionManager
 	valueCtx    sdk.ValueContext
@@ -102,6 +104,8 @@ type DiscoverConnector struct {
 type clientTask struct {
 	updateTask *serviceUpdateTask
 	op         taskOp
+	// byKey 表示注销时只能按 key 清理（没有找到任务实例时的兼容路径）
+	byKey bool
 }
 
 // Init 初始化插件
@@ -127,6 +131,7 @@ func (g *DiscoverConnector) Init(ctx *plugin.InitContext, createClient DiscoverC
 // StartUpdateRoutines 初始化connector调度主协程
 func (g *DiscoverConnector) StartUpdateRoutines() {
 	g.updateTaskSet = &sync.Map{}
+	g.registeredTasks = &sync.Map{}
 	g.taskChannel = make(chan *clientTask, g.queueSize)
 	g.retryPriorityTaskChannel = make(chan model.ServiceEventKey, g.queueSize)
 	go g.doSend()
@@ -199,6 +204,9 @@ func (g *DiscoverConnector) doRetry() {
 
 // 执行任务重试调度
 func (g *DiscoverConnector) scheduleRetry(task *serviceUpdateTask) {
+	if task.isDeregistered() {
+		return
+	}
 	task.retryLock.Lock()
 	defer task.retryLock.Unlock()
 	if atomic.CompareAndSwapUint32(&task.longRun, retryTask, firstTask) {
@@ -260,10 +268,26 @@ func (g *DiscoverConnector) doSend() {
 	}
 }
 
+// storeUpdateTask 调度任务，并在任务实例已注销时立即撤回，避免晚到回包重新调度
+func (g *DiscoverConnector) storeUpdateTask(updateTask *serviceUpdateTask) {
+	g.updateTaskSet.Store(updateTask.ServiceEventKey, updateTask)
+	if updateTask.isDeregistered() {
+		if value, ok := g.updateTaskSet.Load(updateTask.ServiceEventKey); ok && value.(*serviceUpdateTask) == updateTask {
+			g.updateTaskSet.Delete(updateTask.ServiceEventKey)
+		}
+	}
+}
+
 // 重试更新任务
 func (g *DiscoverConnector) retryUpdateTask(updateTask *serviceUpdateTask, err error, notReady bool) {
+	if updateTask.isDeregistered() {
+		return
+	}
 	updateTask.retryLock.Lock()
 	defer updateTask.retryLock.Unlock()
+	if updateTask.isDeregistered() {
+		return
+	}
 	if atomic.CompareAndSwapUint32(&updateTask.longRun, firstTask, retryTask) {
 		g.logCtx.GetNetworkLogger().Warnf("retry: task %s for error %v", updateTask.ServiceEventKey, err)
 		if notReady {
@@ -272,7 +296,7 @@ func (g *DiscoverConnector) retryUpdateTask(updateTask *serviceUpdateTask, err e
 		} else {
 			updateTask.retryDeadline = time.After(taskRetryInterval)
 		}
-		g.updateTaskSet.Store(updateTask.ServiceEventKey, updateTask)
+		g.storeUpdateTask(updateTask)
 		if updateTask.targetCluster == config.BuiltinCluster {
 			g.retryPriorityTaskChannel <- updateTask.ServiceEventKey
 		}
@@ -330,11 +354,15 @@ func discoverResponseToEvent(logCtx *log.ContextLogger, resp *apiservice.Discove
 
 // 将任务加入调度列表
 func (g *DiscoverConnector) addUpdateTaskSet(updateTask *serviceUpdateTask) {
-	if atomic.CompareAndSwapUint32(&updateTask.longRun, firstTask, longRunning) {
-		g.logCtx.GetNetworkLogger().Infof("serviceEvent %s update has been scheduled, interval %v",
-			updateTask.ServiceEventKey, updateTask.updateInterval)
-		g.updateTaskSet.Store(updateTask.ServiceEventKey, updateTask)
+	if !atomic.CompareAndSwapUint32(&updateTask.longRun, firstTask, longRunning) {
+		return
 	}
+	if updateTask.isDeregistered() {
+		return
+	}
+	g.logCtx.GetNetworkLogger().Infof("serviceEvent %s update has been scheduled, interval %v",
+		updateTask.ServiceEventKey, updateTask.updateInterval)
+	g.storeUpdateTask(updateTask)
 }
 
 // 上报调用结果
@@ -355,10 +383,23 @@ func (g *DiscoverConnector) onAddListener(
 }
 
 // 处理删除服务实例更新任务
-func (g *DiscoverConnector) onDelListener(taskKey *model.ServiceEventKey) {
+func (g *DiscoverConnector) onDelListener(streamingClient *StreamingClient, clientTask *clientTask) {
+	updateTask := clientTask.updateTask
 	g.logCtx.GetNetworkLogger().Infof("%s, onDelListener: task %s removed from updateTaskSet",
-		g.ServiceConnector.GetSDKContextID(), *taskKey)
-	g.updateTaskSet.Delete(*taskKey)
+		g.ServiceConnector.GetSDKContextID(), updateTask.ServiceEventKey)
+	g.removeScheduledTask(updateTask, clientTask.byKey)
+	if streamingClient != nil {
+		streamingClient.removeTask(updateTask)
+	}
+}
+
+// removeScheduledTask 清理被注销的任务；按实例清理时不会误删同 key 的新实例
+func (g *DiscoverConnector) removeScheduledTask(updateTask *serviceUpdateTask, byKey bool) {
+	if byKey {
+		g.updateTaskSet.Delete(updateTask.ServiceEventKey)
+	} else if value, ok := g.updateTaskSet.Load(updateTask.ServiceEventKey); ok && value.(*serviceUpdateTask) == updateTask {
+		g.updateTaskSet.Delete(updateTask.ServiceEventKey)
+	}
 }
 
 // 处理消费者任务
@@ -367,7 +408,7 @@ func (g *DiscoverConnector) onClientTask(streamingClient *StreamingClient, clien
 	case opAddListener:
 		streamingClient = g.onAddListener(streamingClient, clientTask.updateTask)
 	case opDelListener:
-		g.onDelListener(&clientTask.updateTask.ServiceEventKey)
+		g.onDelListener(streamingClient, clientTask)
 	}
 	return streamingClient
 }
@@ -465,22 +506,44 @@ func (s *StreamingClient) takeAgentTask(key model.ServiceEventKey) *serviceUpdat
 				return s.finishAgentTask(pending.task)
 			}
 		}
-		return nil
-	}
-	// Polaris sends one reply per request, in order. Some failures omit the service
-	// header, so use the send order when the response has no usable key.
-	if key.Type == model.EventUnknown || key.Namespace == "" {
-		var first pendingDiscoverTask
-		for _, pending := range s.pendingTasks {
-			if first.task == nil || pending.order < first.order {
-				first = pending
-			}
-		}
-		if first.task != nil && first.task.Type == model.EventAgentServices {
-			return s.finishAgentTask(first.task)
-		}
 	}
 	return nil
+}
+
+// takeHeaderlessTask consumes a reply without a usable service header for the earliest
+// pending request of any type. Polaris sends one reply per request, in order, and some
+// failures omit the service header.
+func (s *StreamingClient) takeHeaderlessTask(key model.ServiceEventKey) *serviceUpdateTask {
+	if key.Type != model.EventUnknown && key.Namespace != "" {
+		return nil
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	var first pendingDiscoverTask
+	for _, pending := range s.pendingTasks {
+		if first.task == nil || pending.order < first.order {
+			first = pending
+		}
+	}
+	if first.task == nil {
+		return nil
+	}
+	first.task.lastUpdateTime.Store(time.Now())
+	delete(s.pendingTasks, first.task.ServiceEventKey)
+	return first.task
+}
+
+// removeTask releases the stream reference to a deregistered task. Its pending entry stays
+// until the in-flight reply arrives so send-order attribution keeps consuming that reply.
+func (s *StreamingClient) removeTask(task *serviceUpdateTask) {
+	if s == nil {
+		return
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, ok := s.agentTasks[task.ServiceEventKey]; ok && current == task {
+		delete(s.agentTasks, task.ServiceEventKey)
+	}
 }
 
 func (s *StreamingClient) finishAgentTask(task *serviceUpdateTask) *serviceUpdateTask {
@@ -574,6 +637,32 @@ func (s *StreamingClient) checkErrorReport(grpcErr error, resp *apiservice.Disco
 	return false, 0, nil
 }
 
+// notifyAgentReply 把一个回包交给 Agent 目录任务
+func (s *StreamingClient) notifyAgentReply(task *serviceUpdateTask, resp *apiservice.DiscoverResponse) {
+	logDiscoverResponse(s.connector.logCtx, resp, s.connection)
+	code := pb.ConvertServerErrorToRpcError(resp.GetCode().GetValue())
+	s.connector.reportCallStatus(s, task, int32(code), !model.IsServerException(resp.GetCode().GetValue()))
+	atomic.AddUint64(&task.successUpdates, 1)
+	task.notifyAgent(s, &serverconnector.ServiceEvent{ServiceEventKey: task.ServiceEventKey, Value: resp})
+	s.connector.addUpdateTaskSet(task)
+}
+
+// notifyOrdinaryReply 把一个回包交给普通服务发现任务
+func (s *StreamingClient) notifyOrdinaryReply(task *serviceUpdateTask, resp *apiservice.DiscoverResponse) {
+	task.lastUpdateTime.Store(time.Now())
+	atomic.AddUint64(&task.successUpdates, 1)
+	svcEvent, discoverCode := discoverResponseToEvent(s.connector.logCtx, resp, task.ServiceEventKey, s.connection)
+	// 没有返回grpc错误，返回的消息合法且不是返回了5XX，认为这次调用成功了
+	s.connector.connManager.ReportSuccess(s.connection.ConnID, int32(discoverCode), GetUpdateTaskRequestTime(task))
+	if task.isDeregistered() {
+		return
+	}
+	// 触发回调事件
+	task.handler.OnServiceUpdate(svcEvent)
+	// 服务如果没有被删除，则添加后续轮询
+	s.connector.addUpdateTaskSet(task)
+}
+
 // 使用streamClient进行收包，并更新服务信息
 func (s *StreamingClient) receiveAndNotify() {
 	s.connector.logCtx.GetNetworkLogger().Infof("%s, receiveAndNotify of streamingClient %s start to receive message",
@@ -594,13 +683,20 @@ func (s *StreamingClient) receiveAndNotify() {
 		}
 		if grpcErr == nil {
 			if task := s.takeAgentTask(svcKey); task != nil {
-				logDiscoverResponse(s.connector.logCtx, resp, s.connection)
-				code := pb.ConvertServerErrorToRpcError(resp.GetCode().GetValue())
-				s.connector.reportCallStatus(s, task, int32(code), !model.IsServerException(resp.GetCode().GetValue()))
-				atomic.AddUint64(&task.successUpdates, 1)
-				task.notifyAgent(s, &serverconnector.ServiceEvent{ServiceEventKey: task.ServiceEventKey, Value: resp})
-				s.connector.addUpdateTaskSet(task)
+				s.notifyAgentReply(task, resp)
 				continue
+			}
+			if !model.IsSuccessResultCode(resp.GetCode().GetValue()) {
+				if task := s.takeHeaderlessTask(svcKey); task != nil {
+					// Some failures omit the service header; deliver them in send order.
+					if task.Type == model.EventAgentServices {
+						s.notifyAgentReply(task, resp)
+					} else {
+						logDiscoverResponse(s.connector.logCtx, resp, s.connection)
+						s.notifyOrdinaryReply(task, resp)
+					}
+					continue
+				}
 			}
 		}
 		report, code, discoverErr := s.checkErrorReport(grpcErr, resp)
@@ -643,17 +739,7 @@ func (s *StreamingClient) receiveAndNotify() {
 		tasks := s.getSvcUpdateTasks(&svcKey)
 		if len(tasks) > 0 {
 			// 执行正常回调操作
-			updateTask := tasks[0]
-			updateTask.lastUpdateTime.Store(time.Now())
-			atomic.AddUint64(&updateTask.successUpdates, 1)
-			// g.reportCallStatus(curClient, updateTask, nil, true)
-			// 触发回调事件
-			svcEvent, discoverCode := discoverResponseToEvent(s.connector.logCtx, resp, updateTask.ServiceEventKey, s.connection)
-			// 没有返回grpc错误，返回的消息合法且不是返回了5XX，认为这次调用成功了
-			s.connector.connManager.ReportSuccess(s.connection.ConnID, int32(discoverCode), GetUpdateTaskRequestTime(updateTask))
-			updateTask.handler.OnServiceUpdate(svcEvent)
-			// 服务如果没有被删除，则添加后续轮询
-			s.connector.addUpdateTaskSet(updateTask)
+			s.notifyOrdinaryReply(tasks[0], resp)
 		} else {
 			s.connector.logCtx.GetNetworkLogger().Errorf("%s, can not get task %s from streamingClient %s pendingTask",
 				s.connector.ServiceConnector.GetSDKContextID(), svcKey, s.reqID)
@@ -666,6 +752,9 @@ func (s *StreamingClient) receiveAndNotify() {
 func (s *StreamingClient) queueTask(task *serviceUpdateTask) (available, queued bool) {
 	if s == nil || s.IsEndStream() {
 		return false, false
+	}
+	if task.isDeregistered() {
+		return true, false
 	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -846,6 +935,9 @@ func (g *DiscoverConnector) clearIdleClient(client *StreamingClient, forceClear 
 // 异步处理发现事件
 func (g *DiscoverConnector) asyncUpdateTask(
 	streamingClient *StreamingClient, task *serviceUpdateTask) *StreamingClient {
+	if task.isDeregistered() {
+		return streamingClient
+	}
 	// 服务发现请求是否已经准备可以处理
 	// 需要获取discover集群完毕，以及地域信息获取完毕
 	var notReadyErr error
@@ -896,6 +988,9 @@ func (g *DiscoverConnector) asyncUpdateTask(
 // 处理更新任务
 func (g *DiscoverConnector) processUpdateTask(
 	streamingClient *StreamingClient, task *serviceUpdateTask) *StreamingClient {
+	if task.isDeregistered() {
+		return streamingClient
+	}
 	if !task.needUpdate() {
 		// 未到更新时间
 		return streamingClient
@@ -955,11 +1050,20 @@ type serviceUpdateTask struct {
 	retryLock   *sync.Mutex
 	agentMu     sync.Mutex
 	agentStream *StreamingClient
+	// deregistered 标记任务实例已被注销，晚到回包和重试不能再调度它
+	deregistered uint32
+}
+
+func (s *serviceUpdateTask) isDeregistered() bool {
+	return atomic.LoadUint32(&s.deregistered) > 0
 }
 
 func (s *serviceUpdateTask) notifyAgent(stream *StreamingClient, event *serverconnector.ServiceEvent) {
 	s.agentMu.Lock()
 	defer s.agentMu.Unlock()
+	if s.isDeregistered() {
+		return
+	}
 	if s.agentStream == stream {
 		s.handler.OnServiceUpdate(event)
 	}
@@ -1049,11 +1153,17 @@ func (g *DiscoverConnector) RegisterServiceHandler(svcEventHandler *serverconnec
 	}
 	g.logCtx.GetNetworkLogger().Debugf(
 		"register update task for service %s, update interval %v", updateTask.ServiceEventKey, updateTask.updateInterval)
+	if g.registeredTasks != nil {
+		g.registeredTasks.Store(updateTask.ServiceEventKey, updateTask)
+	}
 	return g.addFirstTask(updateTask)
 }
 
 // 往队列插入任务
 func (g *DiscoverConnector) addFirstTask(updateTask *serviceUpdateTask) error {
+	if updateTask.isDeregistered() {
+		return nil
+	}
 	task := &clientTask{updateTask: updateTask, op: opAddListener}
 	g.logCtx.GetNetworkLogger().Infof("%s, addFirstTask: start to add first task for %s",
 		g.ServiceConnector.GetSDKContextID(), updateTask)
@@ -1088,9 +1198,22 @@ func (g *DiscoverConnector) DeRegisterServiceHandler(key *model.ServiceEventKey)
 	updateTask.Service = key.Service
 	updateTask.Namespace = key.Namespace
 	updateTask.Type = key.Type
+	updateTask.Direction = key.Direction
+	byKey := true
+	if g.registeredTasks != nil {
+		if value, ok := g.registeredTasks.LoadAndDelete(*key); ok {
+			if registered, ok := value.(*serviceUpdateTask); ok {
+				// 按任务实例注销，避免误伤同 key 的新实例
+				atomic.StoreUint32(&registered.deregistered, 1)
+				updateTask = registered
+				byKey = false
+			}
+		}
+	}
 	task := &clientTask{
 		updateTask: updateTask,
-		op:         opDelListener}
+		op:         opDelListener,
+		byKey:      byKey}
 	g.logCtx.GetNetworkLogger().Infof("%s, DeRegisterServiceHandler: start to add deregister task %s",
 		g.ServiceConnector.GetSDKContextID(), updateTask)
 	select {
