@@ -49,12 +49,14 @@ const (
 var (
 	// 请求与应答的类型转换
 	namingTypeReqToResp = map[service_manage.DiscoverRequest_DiscoverRequestType]service_manage.DiscoverResponse_DiscoverResponseType{
-		service_manage.DiscoverRequest_UNKNOWN:    service_manage.DiscoverResponse_UNKNOWN,
-		service_manage.DiscoverRequest_ROUTING:    service_manage.DiscoverResponse_ROUTING,
-		service_manage.DiscoverRequest_CLUSTER:    service_manage.DiscoverResponse_CLUSTER,
-		service_manage.DiscoverRequest_INSTANCE:   service_manage.DiscoverResponse_INSTANCE,
-		service_manage.DiscoverRequest_RATE_LIMIT: service_manage.DiscoverResponse_RATE_LIMIT,
-		service_manage.DiscoverRequest_SERVICES:   service_manage.DiscoverResponse_SERVICES,
+		service_manage.DiscoverRequest_UNKNOWN:           service_manage.DiscoverResponse_UNKNOWN,
+		service_manage.DiscoverRequest_ROUTING:           service_manage.DiscoverResponse_ROUTING,
+		service_manage.DiscoverRequest_CLUSTER:           service_manage.DiscoverResponse_CLUSTER,
+		service_manage.DiscoverRequest_INSTANCE:          service_manage.DiscoverResponse_INSTANCE,
+		service_manage.DiscoverRequest_RATE_LIMIT:        service_manage.DiscoverResponse_RATE_LIMIT,
+		service_manage.DiscoverRequest_SERVICES:          service_manage.DiscoverResponse_SERVICES,
+		service_manage.DiscoverRequest_LANE:              service_manage.DiscoverResponse_LANE,
+		service_manage.DiscoverRequest_NEARBY_ROUTE_RULE: service_manage.DiscoverResponse_NEARBY_ROUTE_RULE,
 	}
 )
 
@@ -658,6 +660,8 @@ func (n *namingServer) Discover(server service_manage.PolarisGRPC_DiscoverServer
 			n.rwMutex.RLock()
 			ratelimit = n.serviceRateLimits[*key]
 			n.rwMutex.RUnlock()
+		case service_manage.DiscoverRequest_LANE, service_manage.DiscoverRequest_NEARBY_ROUTE_RULE:
+			// 默认路由链会查询泳道和就近规则，mock 未配置时返回空的成功响应。
 		case service_manage.DiscoverRequest_SERVICES:
 			busi := req.Service.Business.GetValue()
 			n.rwMutex.RLock()

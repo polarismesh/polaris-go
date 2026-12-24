@@ -30,6 +30,8 @@ consumer:
   localCache:
     # 缓存类型
     type: inmemory
+    # 本测试套件不验证磁盘缓存恢复，避免不同用例之间共享落盘规则
+    persistEnable: false
     # 服务超时淘汰时间
     serviceExpireTime: 24h
     # 服务刷新间隔
