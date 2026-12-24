@@ -8,17 +8,7 @@
 
 ### 新增特性
 
-- **AI Agent Registry**：新增 AI Agent、MCP 和 Skill 相关协议模型；Consumer
-  发现响应新增 `ServiceType`、`ServiceRevision` 和 `ExtendedMetadata`。
-- **Agent/MCP 实例注册**：支持标准 AI Agent 与 MCP 实例 metadata，并可与普通
-  服务发现、路由和负载均衡共用现有 Provider/Consumer 链路。
-- **Skill Registry**：新增 `SkillAPI`，支持 published Skill 查询、分页列表、
-  Markdown/ZIP 下载、安全解压、安装、本地持久化和网络异常 fallback。
-- **Service Contract**：新增 `ProviderAPI.ReportServiceContract` 和
-  `ConsumerAPI.GetServiceContract`，并提供可选的 Provider 上报开关。
-- **MCP metadata**：新增无状态 MCP metadata helper，支持
-  `mcp-streamable-http`、`mcp-sse` 和 `mcp-stdio` 校验。
-- **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`。`reportVersion: 1`
+- **实例类型指标语义**：`reportVersion: 1`
   的 Prometheus 指标和审计继续输出 `callee_instance_type=microservice|mcp|a2a`；
   公开的 `NormalizeInstanceType`、`SetInstanceType` 和 `GetInstanceType` 保留
   `a2a` / `agent` 各自语义；`reportVersion: 2` 仅在指标边界将 A2A 统一归一为 `agent`。
@@ -30,7 +20,6 @@
   v2 Push 路径只按 `callee_instance_type` 分组，不带 `instance=<SDKContextID>`；
   标准 Pushgateway 的 PUT 会整组覆盖，多实例隔离、持久化和去重由网关侧负责。
   已配置的 `pushGatewayBatchSemantics` 会被忽略。
-- **示例**：新增 AI Registry Agent、MCP 和 Skill 示例及真实服务端 E2E 脚本。
 
 ### 修复
 
@@ -43,6 +32,26 @@
   （关闭持久化时仍淘汰内存条目和刷新任务）。
   本地验证、Linux 部署包、日志打包和清理脚本见 [Agent 目录验证](examples/agent-discovery-cache/README-zh.md)。
   示例支持 `--keep` 保留验证进程与远端服务，由 `cleanup.sh --run-id` 的 `--stop-processes` 或 `--delete-service` 显式清理。
+
+## [v1.8.0] - 2026-12-04
+
+> 发布说明：[v1.8.0 Release](https://github.com/polarismesh/polaris-go/releases/tag/v1.8.0)。
+
+### 新增特性
+
+- **AI Agent Registry**：新增 AI Agent、MCP 和 Skill 相关协议模型；Consumer
+  发现响应新增 `ServiceType`、`ServiceRevision` 和 `ExtendedMetadata`。
+- **Agent/MCP 实例注册**：支持标准 AI Agent 与 MCP 实例 metadata，并可与普通
+  服务发现、路由和负载均衡共用现有 Provider/Consumer 链路。
+- **Skill Registry**：新增 `SkillAPI`，支持 published Skill 查询、分页列表、
+  Markdown/ZIP 下载、安全解压、安装、本地持久化和网络异常 fallback。
+- **Service Contract**：新增 `ProviderAPI.ReportServiceContract` 和
+  `ConsumerAPI.GetServiceContract`，并提供可选的 Provider 上报开关。
+- **MCP metadata**：新增无状态 MCP metadata helper，支持
+  `mcp-streamable-http`、`mcp-sse` 和 `mcp-stdio` 校验。
+- **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`，Prometheus 和审计
+  指标增加 `callee_instance_type=microservice|mcp|a2a` 维度。
+- **示例**：新增 AI Registry Agent、MCP 和 Skill 示例及真实服务端 E2E 脚本。
 
 ### 维护
 
