@@ -8,6 +8,44 @@
 
 ### 新增特性
 
+- **Agent 自动搜索**：新增 `AgentDiscoveryAPI` 及 `DiscoverAgentServices`，支持按 namespace
+  查询 AI Agent 服务目录和目录版本（revision）。SDK 复用 Discover 常驻流每 2 秒刷新目录；
+  开启 `consumer.localCache.persistEnable` 时，Agent 目录快照写入 `polaris/backup`（`svc#<namespace>#<scope>#agent_services.json`）；
+  重启后先恢复为未确认快照，首次查询仍等服务端确认或更新，仅网络错误或超时时回退；
+  鉴权失败清空快照并删除备份，其他协议或数据错误直接返回。
+  目录与其他 LocalCache 条目共用 `consumer.localCache.serviceExpireTime` 有效期，到期未读取会淘汰并删除备份
+  （关闭持久化时仍淘汰内存条目和刷新任务）。
+  鉴权复用 `global.serverConnector.token`，传入调用级凭证时返回 `ErrCodeAPIInvalidArgument`。
+  本地验证、Linux 部署包、日志打包和清理脚本见 [Agent 目录验证](examples/agent-discovery-cache/README-zh.md)。
+  示例支持 `--keep` 保留验证进程与远端服务，由 `cleanup.sh --run-id` 的 `--stop-processes` 或 `--delete-service` 显式清理。
+- **MCP / Agent 调用监控**：`ServiceCallResult` 新增可选 `ToolName`、`HTTPStatus` 和
+  `CompletedAt`。Prometheus `reportVersion: 2` 导出总调用、成功、4xx、5xx、总耗时、
+  最大耗时和最小耗时七项 `upstream_rq_*` 调用指标，其中 `upstream_rq_timeout` 为总耗时，
+  耗时保留小数毫秒；所有 `upstream_rq_*` 指标增加 `callee_tool` 标签，用于区分同一 MCP
+  服务的不同 Tool（A2A 与普通微服务为空）。支持 Pull 导出和 Push 上报：v2 Push 按实例
+  类型和 UTC 完成分钟封存固定批次，写入
+  `/metrics/job/polaris-client/callee_instance_type/{agent|mcp}`，携带版本、SDKContextID、
+  批次号和完成分钟请求头；接收端返回 HTTP 200/202 即视为接收成功，可重试失败按原批次
+  退避重试，4xx 直接丢弃。v2 Push 路径只按 `callee_instance_type` 分组，不带
+  `instance=<SDKContextID>`；标准 Pushgateway 的 PUT 会整组覆盖，多实例隔离、持久化和
+  去重由网关侧负责。
+
+### 兼容性说明
+
+- **实例类型语义**：`reportVersion: 1` 的 Prometheus 指标和审计继续输出
+  `callee_instance_type=microservice|mcp|a2a`；公开的 `NormalizeInstanceType`、
+  `SetInstanceType` 和 `GetInstanceType` 保留 `a2a` / `agent` 各自语义；`reportVersion: 2`
+  仅在指标边界将 A2A 统一归一为 `agent`。
+- **旧推送配置兼容**：v2 Push 不再要求 `pushGatewayBatchSemantics: true`，已有 YAML 中的
+  `pushGatewayBatchSemantics` 会被忽略；`Config.PushGatewayBatchSemantics` 字段已移除，
+  程序化设置该字段的调用方需要同步删除。
+
+## [v1.8.0] - 2026-12-04
+
+> 发布说明：[v1.8.0 Release](https://github.com/polarismesh/polaris-go/releases/tag/v1.8.0)。
+
+### 新增特性
+
 - **AI Agent Registry**：新增 AI Agent、MCP 和 Skill 相关协议模型；Consumer
   发现响应新增 `ServiceType`、`ServiceRevision` 和 `ExtendedMetadata`。
 - **Agent/MCP 实例注册**：支持标准 AI Agent 与 MCP 实例 metadata，并可与普通
@@ -18,30 +56,9 @@
   `ConsumerAPI.GetServiceContract`，并提供可选的 Provider 上报开关。
 - **MCP metadata**：新增无状态 MCP metadata helper，支持
   `mcp-streamable-http`、`mcp-sse` 和 `mcp-stdio` 校验。
-- **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`。`reportVersion: 1`
-  的 Prometheus 指标和审计继续输出 `callee_instance_type=microservice|mcp|a2a`；
-  公开的 `NormalizeInstanceType`、`SetInstanceType` 和 `GetInstanceType` 保留
-  `a2a` / `agent` 各自语义；`reportVersion: 2` 仅在指标边界将 A2A 统一归一为 `agent`。
-- **MCP / Agent v2 调用指标**：`ServiceCallResult` 新增可选 `ToolName`、
-  `HTTPStatus` 和 `CompletedAt`。Prometheus `reportVersion: 2` 导出七项调用指标，
-  其中 `upstream_rq_timeout` 为总耗时，耗时保留小数毫秒；Push 按实例类型和 UTC
-  完成分钟封存固定批次，携带版本、SDKContextID、批次号和完成分钟请求头并原批次重试。
-  v2 Push 必须显式配置 `pushGatewayBatchSemantics: true`，仅用于按
-  `(SDKContextID, callee_instance_type, batch_id)` 幂等并按完成分钟累加的 Polaris
-  Pushgateway；标准 Pushgateway 的 PUT 覆盖语义不满足该契约。
+- **实例类型指标**：`ServiceCallResult` 新增 `InstanceType`，Prometheus 和审计
+  指标增加 `callee_instance_type=microservice|mcp|a2a` 维度。
 - **示例**：新增 AI Registry Agent、MCP 和 Skill 示例及真实服务端 E2E 脚本。
-
-### 修复
-
-- `DiscoverAgentServices` 首次等待目录加载，随后读取本地缓存。SDK 复用 Discover 常驻流每 2 秒刷新目录并携带 revision。
-  鉴权使用 `global.serverConnector.token`，传入调用级凭证时返回 `ErrCodeAPIInvalidArgument`。
-  开启 `consumer.localCache.persistEnable` 时，Agent 目录快照写入 `polaris/backup`（`svc#<namespace>#<scope>#agent_services.json`）；
-  重启后先恢复为未确认快照，首次查询仍等服务端确认或更新，仅网络错误或超时时回退；
-  鉴权失败清空快照并删除备份，其他协议或数据错误直接返回。
-  目录与其他 LocalCache 条目共用 `consumer.localCache.serviceExpireTime` 有效期，到期未读取会淘汰并删除备份
-  （关闭持久化时仍淘汰内存条目和刷新任务）。
-  本地验证、Linux 部署包、日志打包和清理脚本见 [Agent 目录验证](examples/agent-discovery-cache/README-zh.md)。
-  示例支持 `--keep` 保留验证进程与远端服务，由 `cleanup.sh --run-id` 的 `--stop-processes` 或 `--delete-service` 显式清理。
 
 ### 维护
 

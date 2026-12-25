@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	polarisconfig "github.com/polarismesh/polaris-go/pkg/config"
 	polarislog "github.com/polarismesh/polaris-go/pkg/log"
 	"github.com/polarismesh/polaris-go/pkg/model"
 	"github.com/polarismesh/polaris-go/pkg/plugin"
@@ -64,7 +65,6 @@ func newV2Reporter(t *testing.T, mode string) *PrometheusReporter {
 		clientIP:                "127.0.0.1",
 		cfg: &Config{
 			Type: mode, ReportVersion: 2,
-			PushGatewayBatchSemantics: mode == _metricsPush,
 		},
 		logCtx: &polarislog.ContextLogger{},
 	}
@@ -336,9 +336,9 @@ type v2BatchRecord struct {
 	body   []byte
 }
 
-// v2BatchSemanticsReceiver 模拟满足 v2 契约的 Polaris Pushgateway：
-// 批次按 SDKContextID、实例类型和批次号幂等，不同批次按完成分钟累加。
-type v2BatchSemanticsReceiver struct {
+// v2BatchIdentityReceiver 按 SDKContextID、实例类型和批次号记录批次，并在同键
+// 内容变化时返回冲突，用于验证 SDK 重试时保持批次身份和正文不变。
+type v2BatchIdentityReceiver struct {
 	mutex     sync.Mutex
 	batches   map[v2BatchKey]v2BatchRecord
 	order     []v2BatchKey
@@ -346,7 +346,7 @@ type v2BatchSemanticsReceiver struct {
 	conflicts int
 }
 
-func (r *v2BatchSemanticsReceiver) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+func (r *v2BatchIdentityReceiver) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	body, _ := io.ReadAll(request.Body)
 	instanceType := strings.TrimPrefix(request.URL.Path, v2PushPathPrefix)
 	minute, minuteErr := strconv.ParseInt(request.Header.Get(v2HeaderCompletedMinute), 10, 64)
@@ -382,11 +382,11 @@ func (r *v2BatchSemanticsReceiver) ServeHTTP(writer http.ResponseWriter, request
 	writer.WriteHeader(status)
 }
 
-func TestV2PushContractSupportsCrossSDKMinutesAndOutOfOrderRetry(t *testing.T) {
+func TestV2PushRetryKeepsBatchIdentityAcrossSDKsAndMinutes(t *testing.T) {
 	ctx := context.Background()
 	minute1 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	minute2 := minute1.Add(time.Minute)
-	receiver := &v2BatchSemanticsReceiver{loseFirst: true}
+	receiver := &v2BatchIdentityReceiver{loseFirst: true}
 	server := httptest.NewServer(receiver)
 	t.Cleanup(server.Close)
 
@@ -439,7 +439,7 @@ func TestV2PushContractSupportsCrossSDKMinutesAndOutOfOrderRetry(t *testing.T) {
 		fmt.Sprintf("sdk-a/%d", minute1.Unix()): 2,
 		fmt.Sprintf("sdk-a/%d", minute2.Unix()): 1,
 		fmt.Sprintf("sdk-b/%d", minute1.Unix()): 1,
-	}, totals, "乱序重试不得覆盖新窗口或重复累计旧批次")
+	}, totals, "重试必须保持原批次身份，接收端按批次键记录后不得重复累计")
 
 	request, err := http.NewRequest(http.MethodPut,
 		server.URL+v2PushPathPrefix+firstKey.instanceType, bytes.NewReader([]byte("changed")))
@@ -802,13 +802,38 @@ func TestPushCloseSharesBudgetWithLegacyDeleteAndV2Flush(t *testing.T) {
 func TestConfigVerifyReportVersion(t *testing.T) {
 	require.NoError(t, (&Config{ReportVersion: 1}).Verify())
 	require.NoError(t, (&Config{ReportVersion: 2}).Verify())
-	require.ErrorContains(t, (&Config{Type: _metricsPush, ReportVersion: 2}).Verify(),
-		"pushGatewayBatchSemantics")
-	require.NoError(t, (&Config{
-		Type: _metricsPush, ReportVersion: 2, PushGatewayBatchSemantics: true,
-	}).Verify())
+	require.NoError(t, (&Config{Type: _metricsPush, ReportVersion: 2}).Verify())
 	require.Error(t, (&Config{ReportVersion: 3}).Verify())
 	require.Error(t, (&Config{Interval: -time.Second}).Verify())
+}
+
+func TestLegacyBatchSemanticsKeyIsIgnored(t *testing.T) {
+	// Keep this YAML free of ${...}: LoadConfiguration expands environment variables.
+	cfg, err := polarisconfig.LoadConfiguration([]byte(`
+global:
+  api:
+    bindIP: 127.0.0.1
+  serverConnector:
+    addresses:
+      - 127.0.0.1:8091
+  statReporter:
+    enable: true
+    chain: [prometheus]
+    plugin:
+      prometheus:
+        type: push
+        reportVersion: 2
+        address: http://127.0.0.1:9091
+        pushGatewayBatchSemantics: true
+`))
+	require.NoError(t, err)
+	prom, ok := cfg.GetGlobal().GetStatReporter().GetPluginConfig(PluginName).(*Config)
+	require.True(t, ok)
+	assert.Equal(t, _metricsPush, prom.Type)
+	assert.Equal(t, 2, prom.ReportVersion)
+	assert.Equal(t, "http://127.0.0.1:9091", prom.Address)
+	assert.False(t, prom.PushByInstanceType, "legacy pushGatewayBatchSemantics must not enable v1 split push")
+	assert.Equal(t, defaultPushGatewayNamespace, prom.PushGatewayNamespace)
 }
 
 func TestVerifyPushGatewayAddress(t *testing.T) {

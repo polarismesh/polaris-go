@@ -131,15 +131,13 @@ global:
         #范围:1|2
         #2 导出七项指标、v2 总耗时和按类型/完成分钟封存的 Push 批次
         reportVersion: 1
+        #（reportVersion: 2 且 type: push 时）v2 Push 路径只按 callee_instance_type 分组，
+        #不带 instance/SDKContextID；
+        #标准 Pushgateway 的 PUT 会整组覆盖，多实例隔离、持久化和去重由网关侧负责
         #描述: v1 Push 是否按被调实例类型拆分路径
         #类型:bool
         #默认值:false
         pushByInstanceType: false
-        #描述: 确认 Pushgateway 支持 v2 批次语义
-        #类型:bool
-        #默认值:false
-        #reportVersion=2 且 type=push 时必须为 true；标准 Pushgateway 的 PUT 会覆盖同分组，不满足该契约
-        pushGatewayBatchSemantics: false
         # #描述: 设置 pushgateway 的地址, 仅 type == push 时生效
         # #类型:string
         # #默认 ${global.serverConnector.addresses[0]}:9091
